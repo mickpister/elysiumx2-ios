@@ -645,6 +645,189 @@ enum LinuxSelfTest {
             check("Claim #4 Taproot PQC key mismatch detected", !bad.valid && (bad.reason ?? "").contains("curve check failed"))
         }
 
+
+        // MARK: DNIS additive self-tests (Genesis, distributed address parsing, ZK-TLS padlock, reconnect, onboarding)
+        do {
+            // Genesis Anchor
+            let genesis = DnisGenesis.deriveSwarm()
+            check("DNIS Genesis statement is the Dec 23, 2026 Times headline", genesis.statement == "The Times 23/Dec/2026 UK's tech and law sectors boom on AI — while cutting 34,000 jobs")
+            check("DNIS GENESIS_ANCHOR matches canonical constant", genesis.genesisAnchorHex == "758f9ff3fe21303b1648d8915d4a2d53df997897338aa77034feeaee24fc3d166fedd5823dcb4eb2772636e42dd62de6bf8145316a6b7509821cae5120a76adf")
+            check("DNIS MERKLE_GENESIS_ROOT matches canonical constant", genesis.merkleGenesisRootHex == "244c56e91ed646f48a0dc4e945d8cfd1c68ea9e67f1ba660d71028a6c1709eae")
+            check("DNIS Genesis verifies offline with zero persistent nodes", DnisGenesis.verifyCanonical())
+            var tamperedAnchor = Array(DnisGenesis.anchorHex)
+            tamperedAnchor[10] = tamperedAnchor[10] == "0" ? "1" : "0"
+            check("DNIS Genesis single-bit tamper rejected", !DnisGenesis.verifyCanonical(anchorHex: String(tamperedAnchor)))
+            check("DNIS Genesis root tamper rejected", !DnisGenesis.verifyCanonical(merkleRootHex: String(repeating: "0", count: 64)))
+            check("DNIS Genesis statement tamper rejected", !DnisGenesis.verify(pchGlobal: DnisPch.computePchGlobal(.publicSwarm, .rollup), presentedGenesisAnchorHex: DnisGenesis.anchorHex, statement: "Different headline").valid)
+            check("DNIS rollup PCH_GLOBAL vector", DnisHex.encode(DnisPch.computePchGlobal(.publicSwarm, .rollup)) == "72d177f4887881f4f1def8628d7cd92978cda165ba22e1364d317f93f0647e03")
+            check("DNIS web PCH_GLOBAL vector", DnisHex.encode(DnisPch.computePchGlobal(.publicSwarm, .web)) == "72d177f4887881f4b44255fd897cd92978cda165ba22e1364d317f93b5f8d39c")
+            check("DNIS PCH_NAME vector", DnisHex.encode(DnisPch.computePchName("johnsmith.7Xk9Pq2Lm4Rt8Z") ?? []) == "28f654366bf5dd5d5a132be4515d7c31e365351f0f1cf12d7edeb9c80f0a073f")
+            check("DNIS PCH_LITERAL vector", DnisHex.encode(DnisPch.computePchLiteral("johnsmith.7Xk9Pq2Lm4Rt8Z") ?? []) == "6a6f686e736d6974682e37586b395071324c6d345274385a0000000000000018")
+            check("DNIS scrypt RFC 7914 empty vector", DnisHex.encode(DnisScrypt.derive(password: [], salt: [], n: 16, r: 1, p: 1, length: 64)).hasPrefix("77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442"))
+            check("DNIS scrypt RFC 7914 password/NaCl vector", DnisHex.encode(DnisScrypt.derive(password: Array("password".utf8), salt: Array("NaCl".utf8), n: 1024, r: 8, p: 16, length: 64)).hasPrefix("fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b373162"))
+
+            // Distributed address parser
+            let pHttps = DnisAddress.parse("https://johnsmith.7Xk9Pq2Lm4Rt8Z/index.html")
+            check("DNIS parse https distributed ID", pHttps?.canonical == "johnsmith.7Xk9Pq2Lm4Rt8Z" && pHttps?.scheme == "https" && pHttps?.pathAndRest == "/index.html")
+            check("DNIS parse gopher distributed ID", DnisAddress.parse("gopher://archive.7Xk9Pq2Lm4Rt8Z/1/")?.scheme == "gopher")
+            check("DNIS parse elysium-irc distributed ID", DnisAddress.parse("elysium-irc://chat.7Xk9Pq2Lm4Rt8Z")?.scheme == "elysium-irc")
+            check("DNIS parse dnis distributed ID", DnisAddress.parse("dnis://node.7Xk9Pq2Lm4Rt8Z:8443/x")?.scheme == "dnis")
+            check("DNIS parse bare distributed ID", DnisAddress.parse("JohnSmith.7Xk9Pq2Lm4Rt8Z")?.canonical == "johnsmith.7Xk9Pq2Lm4Rt8Z")
+            check("DNIS reject ICANN https domain", DnisAddress.parse("https://example.com") == nil)
+            check("DNIS reject .elysium suffix (not pure distributed ID)", DnisAddress.parse("johnsmith.7Xk9Pq2Lm4Rt8Z.elysium") == nil)
+            check("DNIS reject Base58 with 0/O/I/l", DnisAddress.parse("johnsmith.0Xk9Pq2Lm4Rt8Z") == nil && DnisAddress.parse("johnsmith.OXk9Pq2Lm4Rt8Z") == nil)
+            check("DNIS reject 13-char node ID", DnisAddress.parse("johnsmith.7Xk9Pq2Lm4Rt8") == nil)
+            check("DNIS reject other schemes", DnisAddress.parse("ftp://johnsmith.7Xk9Pq2Lm4Rt8Z") == nil)
+            check("DNIS Base58 encode vector", DnisBase58.encode([0, 0, 1]) == "112")
+            check("DNIS scheme allowed for dnis:// distributed ID", ElysiumCore.isSafeNavigationURL("dnis://node.7Xk9Pq2Lm4Rt8Z"))
+            check("DNIS scheme rejected without distributed ID", !ElysiumCore.isSafeNavigationURL("dnis://example.com"))
+
+            // ZK-TLS padlock against the reference container fixture
+            let fixtureURL = URL(fileURLWithPath: "apps/ios/fixtures/dnis-zktls-vector.json")
+            if let fixtureData = try? Data(contentsOf: fixtureURL),
+               let fixture = (try? JSONSerialization.jsonObject(with: fixtureData)) as? [String: Any],
+               let certJson = fixture["certificate"] as? [String: Any],
+               let cert = DnisZkTlsCertificate(json: certJson),
+               let headerJson = fixture["epochHeader"] as? [String: Any],
+               let header = DnisEpochHeader(json: headerJson),
+               let nowMs = DnisJson.int64(fixture["nowMs"]) {
+                let id = cert.distributedId
+                let noRollup = DnisZkTls.verify(certificate: cert, expectedDistributedId: id, nowMs: nowMs + 1000)
+                check("DNIS ZK-TLS amber when no local rollup is attached (pending epoch sync)", noRollup.lockState == "amber" && noRollup.reason == "No local rollup engine attached (pending epoch sync)" && noRollup.checks.ecdsaP384Valid && noRollup.checks.hybridBindingValid && noRollup.checks.dualMatchValid && noRollup.checks.icPinValid && !noRollup.checks.zkRollupSettled)
+                let greenHeader = DnisZkTls.verify(certificate: cert, expectedDistributedId: "https://\(id)/", epochHeader: header, nowMs: nowMs + 1000)
+                check("DNIS ZK-TLS green padlock with cached epoch header", greenHeader.lockState == "green")
+                var tampered = cert
+                tampered.dualBindHex = String(repeating: "0", count: 64)
+                check("DNIS ZK-TLS red on DUAL_BIND tamper", DnisZkTls.verify(certificate: tampered, expectedDistributedId: id, nowMs: nowMs + 1000).lockState == "red")
+                var badSig = cert
+                var sigBytes = [UInt8](Data(base64Encoded: cert.ecdsaP384SignatureBase64) ?? Data())
+                if sigBytes.count > 10 { sigBytes[10] ^= 0x01 }
+                badSig.ecdsaP384SignatureBase64 = Data(sigBytes).base64EncodedString()
+                let redSig = DnisZkTls.verify(certificate: badSig, expectedDistributedId: id, nowMs: nowMs + 1000)
+                check("DNIS ZK-TLS red on ECDSA P-384 signature tamper", redSig.lockState == "red" && !redSig.checks.ecdsaP384Valid)
+                var badHybrid = cert
+                badHybrid.hybridBindingSignature.pqcTranscriptTagHex = String(repeating: "a", count: 64)
+                check("DNIS ZK-TLS red on hybrid Ed25519/ML-DSA-65 binding tamper", DnisZkTls.verify(certificate: badHybrid, expectedDistributedId: id, nowMs: nowMs + 1000).lockState == "red")
+                check("DNIS ZK-TLS red on distributed ID mismatch", DnisZkTls.verify(certificate: cert, expectedDistributedId: "othersite.7Xk9Pq2Lm4Rt8Z", nowMs: nowMs + 1000).lockState == "red")
+                check("DNIS ZK-TLS red when expired", DnisZkTls.verify(certificate: cert, expectedDistributedId: id, nowMs: cert.notAfter + 1).lockState == "red")
+                check("DNIS ZK-TLS amber within 7 days of expiry", DnisZkTls.verify(certificate: cert, expectedDistributedId: id, nowMs: cert.notAfter - 3 * 86_400_000).lockState == "amber")
+                var badProof = cert
+                badProof.zkAcceptanceProof.merklePath = [DnisMerkleStep(siblingHex: String(repeating: "1", count: 64), position: "left")]
+                // Changing the path changes the TBS? No: TBS covers leafHash/root, so signature stays valid; merkle check must fail red.
+                check("DNIS ZK-TLS red on Merkle path not anchored to Genesis Leaf 0", DnisZkTls.verify(certificate: badProof, expectedDistributedId: id, nowMs: nowMs + 1000).lockState == "red")
+                var laterEpoch = cert
+                laterEpoch.zkAcceptanceProof.epochNumber = 4
+                let amberPending = DnisZkTls.verify(certificate: laterEpoch, expectedDistributedId: id, nowMs: nowMs + 1000)
+                check("DNIS ZK-TLS amber or red when later epoch not locally settled", amberPending.lockState != "green")
+                var wrongHeader = header
+                wrongHeader.recursiveAccumulatorHex = String(repeating: "b", count: 64)
+                check("DNIS ZK-TLS red on epoch header accumulator mismatch", DnisZkTls.verify(certificate: cert, expectedDistributedId: id, epochHeader: wrongHeader, nowMs: nowMs + 1000).lockState == "red")
+
+                // BHC verification from reference fixture
+                if let bhcJson = fixture["bhc"] as? [String: Any], let bhc = DnisBrowserHandshakeCertificate(json: bhcJson) {
+                    let issued = bhc.issuedAt
+                    check("DNIS reference BHC hybrid self-signature verifies in Swift", DnisIdentity.verifyBrowserHandshake(bhc, nowMs: issued + 1000).valid)
+                } else {
+                    check("DNIS reference BHC present", false)
+                }
+                if let cerJson = fixture["ceremony"] as? [String: Any], let cer = DnisIdentity.Ceremony(json: cerJson) {
+                    check("DNIS reference BusyBox ceremony binding verifies in Swift", DnisIdentity.verifyCeremonyBinding(cer))
+                } else {
+                    check("DNIS reference ceremony present", false)
+                }
+
+                // Padlock evaluation via address + daemon state
+                let store = DnisCertificateStore()
+                let certText = String(decoding: try! JSONSerialization.data(withJSONObject: ["certificate": certJson, "epochHeader": headerJson]), as: UTF8.self)
+                check("DNIS certificate import", store.importCertificate(jsonText: certText) == id)
+                let daemon = DnisDaemonController()
+                daemon.setEnabled(false)
+                let offPad = DnisPadlock.evaluate(address: "dnis://\(id)", store: store, daemon: daemon, nowMs: nowMs + 1000)
+                check("DNIS padlock amber when optional daemon is off", offPad?.lockState == "amber")
+                check("DNIS padlock amber when no certificate imported", DnisPadlock.evaluate(address: "dnis://othersite.7Xk9Pq2Lm4Rt8Z", store: store, daemon: daemon)?.lockState == "amber")
+
+                // Guided onboarding
+                let session = DnisOnboardingSession.shared
+                daemon.setEnabled(true)
+                session.register(label: "johnsmith")
+                // session uses shared daemon; verify engine directly with isolated daemon below
+                let mux = DnisLocalhostSshMultiplexer()
+                if let onb = DnisOnboarding.run(label: "JohnSmith", tierMb: 250, flavor: "void", daemon: daemon, sshMux: mux, powDifficultyBits: 8, kdfCost: 16) {
+                    check("DNIS onboarding step 1 daemon confirmation", onb.daemonEnabledByUser && onb.genesisVerified)
+                    check("DNIS onboarding step 2 BHC network-wide token verifies", DnisIdentity.verifyBrowserHandshake(onb.networkToken.certificate).valid)
+                    check("DNIS onboarding step 3 self-unique distributed ID", DnisAddress.normalizeDistributedId(onb.distributedId) == onb.distributedId && onb.distributedId.hasPrefix("johnsmith.") && !onb.centralRegistryQueried && !onb.persistentNodesRequired)
+                    check("DNIS onboarding step 3 ceremony binding", DnisIdentity.verifyCeremonyBinding(onb.ceremony))
+                    check("DNIS onboarding step 3 owner delegation issued", onb.delegation != nil)
+                    check("DNIS onboarding step 4 signed container import descriptor", onb.importDescriptor.repository == "mickpister/elysiumx2-dnis-container" && DnisOnboarding.verifyImportDescriptor(onb.importDescriptor, bhc: onb.networkToken.certificate))
+                    let ssh = onb.sshCredentials
+                    check("DNIS onboarding step 5 Ed25519 SSH credential pack", ssh.clientPrivateKeyPem.contains("BEGIN PRIVATE KEY") && ssh.clientPublicKeyPem.contains("BEGIN PUBLIC KEY") && ssh.pinnedHostKeyFingerprint.hasPrefix("SHA256:") && ssh.binding.bindHost == "127.0.0.1" && ssh.binding.port == 2222 && ssh.binding.passwordAuthDisabled && ssh.sshConfigSnippet.contains("PasswordAuthentication no") && ssh.nameCard.containerHandle == "elysium-johnsmith")
+                    if let seed = DnisPem.ed25519Seed(ssh.clientPrivateKeyPem), let pub = DnisPem.ed25519PublicRaw(ssh.clientPublicKeyPem) {
+                        let msg = Array("busybox".utf8)
+                        check("DNIS onboarding step 5 SSH client keypair matches", DnisEd25519.verify(publicKey: pub, message: msg, signature: DnisEd25519.sign(message: msg, seed: seed)))
+                    } else {
+                        check("DNIS onboarding step 5 SSH client keypair parses", false)
+                    }
+                    check("DNIS onboarding step 6 void flavor command", onb.installCommand == "./scripts/elysium-install.sh void-musl nginx none")
+                    check("DNIS onboarding step 6 all flavor aliases", DnisOnboarding.installCommand(flavor: "alpine") == "./scripts/elysium-install.sh alpine nginx none" && DnisOnboarding.installCommand(flavor: "debian") == "./scripts/elysium-install.sh debian-slim nginx none" && DnisOnboarding.installCommand(flavor: "ubuntu") == "./scripts/elysium-install.sh ubuntu-minimal nginx none" && DnisOnboarding.installCommand(flavor: "devuan") == "./scripts/elysium-install.sh devuan-slim nginx none" && DnisOnboarding.installCommand(flavor: "gentoo") == nil)
+                    if let onb2 = DnisOnboarding.run(label: "second", tierMb: 150, flavor: "alpine", daemon: daemon, sshMux: mux, powDifficultyBits: 4, kdfCost: 16) {
+                        check("DNIS BusyBox SSH ports increment from 2222", onb2.sshCredentials.binding.port == 2223)
+                        check("DNIS same label different keys yields different Base58 ID (self-unique)", onb2.distributedId != onb.distributedId)
+                    }
+
+                    // Reconnect state machine
+                    let genesisBundle = DnisGenesis.deriveSwarm()
+                    var local = DnisLocalDaemonState(distributedId: onb.distributedId, handle: "johnsmith", icFingerprintHex: onb.icFingerprintHex, bhc: onb.networkToken.certificate, ceremony: onb.ceremony, containerKeyPair: onb.containerKeyPair, genesisAnchorHex: genesisBundle.genesisAnchorHex, merkleGenesisRootHex: genesisBundle.merkleGenesisRootHex, lastEpoch: 1)
+                    let mgr = DnisReconnectManager()
+                    check("DNIS reconnect starts OFFLINE", mgr.state == "OFFLINE")
+                    let online = mgr.resumeFromLocalState(localState: local, onlinePeerCount: 3, jitterFraction: 0.5)
+                    check("DNIS reconnect ONLINE path", online.state == "ONLINE" && online.stateHistory == ["OFFLINE", "VALIDATING_LOCAL", "REBUILDING_CLOVES", "ONLINE"])
+                    check("DNIS reconnect opens zero sockets before local validation", online.socketsOpenedBeforeValidation == 0 && online.clearnetProbesAttempted == 0 && !online.clearnetFallbackUsed)
+                    check("DNIS reconnect rotates 4 fresh ephemeral garlic hops (2+2)", online.freshHopIds.count == 4 && Set(online.freshHopIds).count == 4)
+                    check("DNIS reconnect epoch + 1 signed gossip lease", online.epochBroadcast?.epoch == 2 && DnisReconnectManager.verifyLeaseAnnouncement(online.epochBroadcast!, containerPublicKeyPem: onb.containerKeyPair.classicalPublicKeyPem, containerPqcPublicKeyHex: onb.containerKeyPair.pqcPublicKeyHex))
+                    if let lease = online.epochBroadcast?.leaseSet {
+                        let decrypted = DnisReconnectManager.decryptLeaseSet(lease, icFingerprintHex: onb.icFingerprintHex)
+                        check("DNIS reconnect gossip lease carries real ChaCha20-Poly1305 encrypted 6-lease set nonce", lease.leaseCount == 6 && lease.nonceHex.count == 24 && decrypted?.count == 6 && Set(decrypted!.map { $0.gatewayHopId }).isSubset(of: Set(online.freshHopIds)))
+                        var tamperedLease = lease
+                        tamperedLease.encryptedLeases[0] ^= 0x01
+                        check("DNIS encrypted lease set tamper rejected", DnisReconnectManager.decryptLeaseSet(tamperedLease, icFingerprintHex: onb.icFingerprintHex) == nil)
+                    } else {
+                        check("DNIS reconnect gossip lease carries encrypted lease set", false)
+                    }
+                    check("DNIS reconnect rebinds synthetic bridge + localhost SSH", (online.syntheticIpv4 ?? "").hasPrefix("100.64.") && online.localhostSsh?.port == 2222)
+                    mgr.goOffline()
+                    check("DNIS reconnect goOffline fail-closed drops hops", mgr.state == "OFFLINE" && mgr.activeHopIds.isEmpty)
+                    let solo = mgr.resumeFromLocalState(localState: local, onlinePeerCount: 0, jitterFraction: 0.5)
+                    check("DNIS reconnect SOLO_LOCAL with jittered backoff", solo.state == "SOLO_LOCAL" && solo.soloBootstrapOperational && solo.backoffMs >= 750 && solo.backoffMs <= 1250 && solo.freshHopIds != online.freshHopIds)
+                    check("DNIS reconnect solo keeps localhost BusyBox SSH", solo.localhostSsh?.bindHost == "127.0.0.1")
+                    let again = mgr.resumeFromLocalState(localState: local, onlinePeerCount: 2, jitterFraction: 0.5)
+                    check("DNIS reconnect epoch increments again", again.epochBroadcast?.epoch == 3)
+                    var badGenesis = local
+                    badGenesis.genesisAnchorHex = String(repeating: "0", count: 128)
+                    let failedGenesis = mgr.resumeFromLocalState(localState: badGenesis, onlinePeerCount: 3, jitterFraction: 0.5)
+                    check("DNIS reconnect fails closed on Genesis mismatch", failedGenesis.state == "OFFLINE" && !failedGenesis.localValidationPassed && failedGenesis.reason.contains("GENESIS_ANCHOR_MISMATCH") && failedGenesis.socketsOpenedBeforeValidation == 0)
+                    local.icFingerprintHex = String(repeating: "1", count: 128)
+                    let failedIc = mgr.resumeFromLocalState(localState: local, onlinePeerCount: 3, jitterFraction: 0)
+                    check("DNIS reconnect fails closed on IC_container pin mismatch", failedIc.state == "OFFLINE" && !failedIc.localValidationPassed)
+                    check("DNIS jittered backoff bounded and exponential", DnisReconnectManager.computeJitteredBackoffMs(attempt: 0, jitterFraction: 0) == 750 && DnisReconnectManager.computeJitteredBackoffMs(attempt: 3, jitterFraction: 1) == 10000 && DnisReconnectManager.computeJitteredBackoffMs(attempt: 20, jitterFraction: 1) == 60000)
+
+                    // Daemon controller default off
+                    let freshDaemon = DnisDaemonController()
+                    check("DNIS daemon toggle reports disabled message when off", !freshDaemon.enabled ? freshDaemon.confirmation().message.contains("off") : true)
+                } else {
+                    check("DNIS guided onboarding runs", false)
+                }
+
+                // GUI page renders all 6 steps
+                let html = DnisOnboardingSession.shared.renderHtml(currentAddress: nil)
+                check("DNIS GUI page renders 6 onboarding steps", html.contains("Step 1") && html.contains("Step 2") && html.contains("Step 4") && html.contains("Step 5") && html.contains("Step 6") && html.contains("elysiumx2-dnis-container"))
+                DnisDaemonController.shared.setEnabled(false)
+                let site = DnisSiteRenderer.statusHtml(address: "gopher://\(id)/")
+                check("DNIS site fails closed when daemon off", site.body.contains("fail-closed"))
+            } else {
+                check("DNIS ZK-TLS fixture present", false)
+            }
+        }
+
         if failed > 0 {
             fputs("\(failed) checks failed\n", stderr)
             exit(1)

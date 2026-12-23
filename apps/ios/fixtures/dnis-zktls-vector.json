@@ -1,0 +1,170 @@
+{
+ "bhc": {
+  "version": 1,
+  "bhcId": "FGCo7wNwMZV8kpcMAM3B8e",
+  "issuedAt": 1798051497304,
+  "expiresAt": 1829587497304,
+  "swarmName": "elysiumx2-dnis-mainnet",
+  "pchGlobalHex": "72d177f4887881f4f1def8628d7cd92978cda165ba22e1364d317f93f0647e03",
+  "networkMetricHex": "c35f5bc35ae93be4d029ab7b319a5e5527baebef114969c5b45620667baed06a",
+  "suiteId": "0x0001-ed25519-mldsa65",
+  "classicalPublicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAY4GckaWOQYl5LIZj+LVDhYQ5XPENOdy7CbtlhgC9/JA=\n-----END PUBLIC KEY-----\n",
+  "pqcPublicKeyHex": "f6b1e4d487ac1a41aa85a61586592dd8c8a9dfbccf011b406d0a89aac8b24903",
+  "offlineRecoveryCommitmentHex": "5e72a20feb4cbb1bc4b6af1cf79f1ba03e79ddc0bb6d838be98a0fa27cf6887a",
+  "selfSignature": {
+   "suiteId": "0x0001-ed25519-mldsa65",
+   "classicalSigBase64": "4fNUlH7Vv/3jAARqzx2zS2UxBRt6XCJ6SXTACgdVagTS555LtAe2rajvHsR2b9BBFGkJVI/1+Ox42wvXY0mfCQ==",
+   "pqcTranscriptTagHex": "6735067632bbbd861f6db7fa724c66ad10e17ccca8cf11e3ef2be7fcfe98121b",
+   "pqcPublicKeyHex": "f6b1e4d487ac1a41aa85a61586592dd8c8a9dfbccf011b406d0a89aac8b24903"
+  }
+ },
+ "bhcPrivate": {
+  "suiteId": "0x0001-ed25519-mldsa65",
+  "classicalPublicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAY4GckaWOQYl5LIZj+LVDhYQ5XPENOdy7CbtlhgC9/JA=\n-----END PUBLIC KEY-----\n",
+  "pqcPublicKeyHex": "f6b1e4d487ac1a41aa85a61586592dd8c8a9dfbccf011b406d0a89aac8b24903",
+  "pqcSecretSeedHex": "017b6c57a2e0a8dfdbda09e1be541d47e268a7836499713816a5b319a2b29e68054d2e5dfec838317c0999554653038a"
+ },
+ "ceremony": {
+  "label": "johnsmith",
+  "nodeIdB58": "UHUZvKZUrsbpZ7",
+  "distributedId": "johnsmith.UHUZvKZUrsbpZ7",
+  "icFingerprintHex": "46789c0bd3fdb2d629589f6a32ef68579df24bc6570d37f7fb9fcb1a6c46355001f2fdb1a6b8d65f7bddde561fa5fea06aa672fa07112784cd0669a4d4099309",
+  "powNonce": 160,
+  "powDifficultyBits": 8,
+  "powDigestHex": "00d558a930e43ba8cd3f33df5bd59725320bca9da07217954f49681ca247ecaa",
+  "blindedOwnerHandleHex": "4054e94ea127d0c162d6e9146b5698d6343bf689f36b0a76810e5458c9965ef0",
+  "containerPublicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA8ZmthI6O+rpph3UoBN3XHlfUD/FSsiDQ2jmte3m56ws=\n-----END PUBLIC KEY-----\n",
+  "containerPqcPublicKeyHex": "86cb4afd63b46c232cc34dc9a478133071d19890fa058a97aa805007cd9a9d47",
+  "csrChallengeHex": "ff9ab0e400ae629141bc0891fc669593049cd6ab327c290754e86ca84a203294",
+  "csrSignature": {
+   "suiteId": "0x0001-ed25519-mldsa65",
+   "classicalSigBase64": "JjYAWgzWCapkDCPhV2YbZLrgAEyNB1xWREisOddZazaj5qIN6bM62JWmqsQIAmekefGTHGAD00v6CEx+NbnLCw==",
+   "pqcTranscriptTagHex": "b225d169fc1c7e98ab23c8c23b6c35a3acd193d813170287d69b08b0e4dbfb8c",
+   "pqcPublicKeyHex": "86cb4afd63b46c232cc34dc9a478133071d19890fa058a97aa805007cd9a9d47"
+  },
+  "pchGlobalHex": "72d177f4887881f4b44255fd897cd92978cda165ba22e1364d317f93b5f8d39c",
+  "pchNameHex": "5a596c25a0cf858848ca5498d4e9820ffb59a2e0e77b5ee45a06baa540f9c8ab",
+  "dualBindHex": "f2def8c3f95aff9d9dbeebe07566998999a13d52fe490a508075eb3777581635"
+ },
+ "containerKeyPair": {
+  "suiteId": "0x0001-ed25519-mldsa65",
+  "classicalPublicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA8ZmthI6O+rpph3UoBN3XHlfUD/FSsiDQ2jmte3m56ws=\n-----END PUBLIC KEY-----\n",
+  "pqcPublicKeyHex": "86cb4afd63b46c232cc34dc9a478133071d19890fa058a97aa805007cd9a9d47",
+  "pqcSecretSeedHex": "5a532757a724174e7a0bc522a70f61fda0720d131b1bd30b7837f323900a41dca14b70e49417a2d3a30905f26ad851bb"
+ },
+ "ownerBlindingFactorHex": "084cc37dfcdc3d5431a50c139f3d2a5c3704974bbbf669001b2ba4c6569df00c",
+ "delegation": {
+  "version": 1,
+  "distributedId": "johnsmith.UHUZvKZUrsbpZ7",
+  "icFingerprintHex": "46789c0bd3fdb2d629589f6a32ef68579df24bc6570d37f7fb9fcb1a6c46355001f2fdb1a6b8d65f7bddde561fa5fea06aa672fa07112784cd0669a4d4099309",
+  "blindedOwnerHandleHex": "4054e94ea127d0c162d6e9146b5698d6343bf689f36b0a76810e5458c9965ef0",
+  "bhcId": "FGCo7wNwMZV8kpcMAM3B8e",
+  "delegatedAt": 1798051497310,
+  "delegationCommitmentHex": "7ab0da67b64f3ef21bbca23d4a5353cbc8ab7aef5691258f2f951f0e04dbcbe8",
+  "ownerSignature": {
+   "suiteId": "0x0001-ed25519-mldsa65",
+   "classicalSigBase64": "Oh/K4ys1CkNAD2EgGJT6pXlUt2Yz7fu/guOiFguAxVZlFf0wQf6O5khEN6mlIodx2W3ygENT86kg+N1aYtB7BA==",
+   "pqcTranscriptTagHex": "e2bb51a5774c7723f3a1e968ec762596941c36a2625af6a63ed905d62dffed42",
+   "pqcPublicKeyHex": "f6b1e4d487ac1a41aa85a61586592dd8c8a9dfbccf011b406d0a89aac8b24903"
+  }
+ },
+ "epochHeader": {
+  "epochNumber": 1,
+  "genesisLeaf0Hex": "244c56e91ed646f48a0dc4e945d8cfd1c68ea9e67f1ba660d71028a6c1709eae",
+  "prevEpochRootHex": "244c56e91ed646f48a0dc4e945d8cfd1c68ea9e67f1ba660d71028a6c1709eae",
+  "stateRootHex": "7cd9fb58ad0d4d081342f3d5a56050e4bfc3841cd79211a9507390aadff0aab2",
+  "recursiveAccumulatorHex": "c13d3c4da8988a604ebf79bba14c9fd1b2fd670168778c49be5f086e5a2574c0",
+  "operationCount": 1,
+  "settledAt": 1798051497311
+ },
+ "zkProof": {
+  "version": 1,
+  "epochNumber": 1,
+  "epochRootHex": "7cd9fb58ad0d4d081342f3d5a56050e4bfc3841cd79211a9507390aadff0aab2",
+  "distributedId": "johnsmith.UHUZvKZUrsbpZ7",
+  "icFingerprintHex": "46789c0bd3fdb2d629589f6a32ef68579df24bc6570d37f7fb9fcb1a6c46355001f2fdb1a6b8d65f7bddde561fa5fea06aa672fa07112784cd0669a4d4099309",
+  "blindedOwnerHandleHex": "4054e94ea127d0c162d6e9146b5698d6343bf689f36b0a76810e5458c9965ef0",
+  "leafHashHex": "871b76aa5e369521f388e9dc76293c4fb6a1cb8ba5311f292059441e20dca5c4",
+  "merklePath": [
+   {
+    "siblingHex": "244c56e91ed646f48a0dc4e945d8cfd1c68ea9e67f1ba660d71028a6c1709eae",
+    "position": "left"
+   }
+  ],
+  "fiatShamirChallengeHex": "037174cff66f9e9b88d3a726155235a93909d5ad6cfb1a5b8524137da7275330",
+  "zkWitnessResponseHex": "a1bb918998952a39f7989998a3502393575bd6a301f43de3e1e80e214790521b",
+  "settledAt": 1798051497311
+ },
+ "certificate": {
+  "version": 1,
+  "certSerialHex": "d0553df0c4d4a2646138826f7b5dcba8",
+  "distributedId": "johnsmith.UHUZvKZUrsbpZ7",
+  "icFingerprintHex": "46789c0bd3fdb2d629589f6a32ef68579df24bc6570d37f7fb9fcb1a6c46355001f2fdb1a6b8d65f7bddde561fa5fea06aa672fa07112784cd0669a4d4099309",
+  "swarmName": "elysiumx2-dnis-mainnet",
+  "pchGlobalHex": "72d177f4887881f4b44255fd897cd92978cda165ba22e1364d317f93b5f8d39c",
+  "pchNameHex": "5a596c25a0cf858848ca5498d4e9820ffb59a2e0e77b5ee45a06baa540f9c8ab",
+  "dualBindHex": "f2def8c3f95aff9d9dbeebe07566998999a13d52fe490a508075eb3777581635",
+  "notBefore": 1798051497313,
+  "notAfter": 1805827497313,
+  "ecdsaP384PublicKeyPem": "-----BEGIN PUBLIC KEY-----\nMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEvPHeJmLKaAv+9GVGzYd/UgCh3ONyBViH\nw8MkyIKIOKJVvghB+SYkZEQ2muXSLHswK9xl8wLnVxfAWWF+wsByy6woEn0RkUgW\n88O9oSUf912k5j13O3dmnsypkqy/rLpk\n-----END PUBLIC KEY-----\n",
+  "hybridPublicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA8ZmthI6O+rpph3UoBN3XHlfUD/FSsiDQ2jmte3m56ws=\n-----END PUBLIC KEY-----\n",
+  "hybridPqcPublicKeyHex": "86cb4afd63b46c232cc34dc9a478133071d19890fa058a97aa805007cd9a9d47",
+  "zkAcceptanceProof": {
+   "version": 1,
+   "epochNumber": 1,
+   "epochRootHex": "7cd9fb58ad0d4d081342f3d5a56050e4bfc3841cd79211a9507390aadff0aab2",
+   "distributedId": "johnsmith.UHUZvKZUrsbpZ7",
+   "icFingerprintHex": "46789c0bd3fdb2d629589f6a32ef68579df24bc6570d37f7fb9fcb1a6c46355001f2fdb1a6b8d65f7bddde561fa5fea06aa672fa07112784cd0669a4d4099309",
+   "blindedOwnerHandleHex": "4054e94ea127d0c162d6e9146b5698d6343bf689f36b0a76810e5458c9965ef0",
+   "leafHashHex": "871b76aa5e369521f388e9dc76293c4fb6a1cb8ba5311f292059441e20dca5c4",
+   "merklePath": [
+    {
+     "siblingHex": "244c56e91ed646f48a0dc4e945d8cfd1c68ea9e67f1ba660d71028a6c1709eae",
+     "position": "left"
+    }
+   ],
+   "fiatShamirChallengeHex": "037174cff66f9e9b88d3a726155235a93909d5ad6cfb1a5b8524137da7275330",
+   "zkWitnessResponseHex": "a1bb918998952a39f7989998a3502393575bd6a301f43de3e1e80e214790521b",
+   "settledAt": 1798051497311
+  },
+  "ecdsaP384SignatureBase64": "MGYCMQCxOVTV1e1dzMw/3azkPaxAq1kKKmXeNPxV3navm6Tl8dRT0vstzo1Q/C6YGfCEGeMCMQDnDYUeQSRtDDmp65XXolzCxuJrhTR8znue3/1Wrox8DwWjKomLZdPmA8L6l7KVF0o=",
+  "hybridBindingSignature": {
+   "suiteId": "0x0001-ed25519-mldsa65",
+   "classicalSigBase64": "wFv33+PSMLIHgGEowDreq2Y5s/dPeLcaMbrmpTkf0LO/dd4gfQHvF6fllVq5uWJs3IRzDoBqI2RNF7iQzsMwBQ==",
+   "pqcTranscriptTagHex": "453979a08c1a2d6a0d85e0509de9a8df7f68e2b6adfc95ebc09f936f477d3c3e",
+   "pqcPublicKeyHex": "86cb4afd63b46c232cc34dc9a478133071d19890fa058a97aa805007cd9a9d47"
+  },
+  "certFingerprintHex": "05b7e56cd22d6111000dbf25ce39358e6c849434a5fdd74a0767308b8b07f7b025d64b8eccc5f549b13d05cba370af0602820acd3c4256bede05369c10210e63"
+ },
+ "nowMs": 1798051497315,
+ "green": {
+  "lockState": "green",
+  "reason": "ElysiumX\u00b2 High-Level ZK-TLS verified (dual-matched PCH + ECDSA P-384 + hybrid PQC + settled ZK rollup)",
+  "distributedId": "johnsmith.UHUZvKZUrsbpZ7",
+  "icFingerprint": "46789c0bd3fdb2d629589f6a32ef68579df24bc6570d37f7fb9fcb1a6c46355001f2fdb1a6b8d65f7bddde561fa5fea06aa672fa07112784cd0669a4d4099309",
+  "certFingerprint": "05b7e56cd22d6111000dbf25ce39358e6c849434a5fdd74a0767308b8b07f7b025d64b8eccc5f549b13d05cba370af0602820acd3c4256bede05369c10210e63",
+  "checks": {
+   "ecdsaP384Valid": true,
+   "hybridBindingValid": true,
+   "dualMatchValid": true,
+   "icPinValid": true,
+   "timeWindowValid": true,
+   "zkRollupSettled": true
+  }
+ },
+ "amberNoRollup": {
+  "lockState": "amber",
+  "reason": "No local rollup engine attached (pending epoch sync)",
+  "distributedId": "johnsmith.UHUZvKZUrsbpZ7",
+  "icFingerprint": "46789c0bd3fdb2d629589f6a32ef68579df24bc6570d37f7fb9fcb1a6c46355001f2fdb1a6b8d65f7bddde561fa5fea06aa672fa07112784cd0669a4d4099309",
+  "certFingerprint": "05b7e56cd22d6111000dbf25ce39358e6c849434a5fdd74a0767308b8b07f7b025d64b8eccc5f549b13d05cba370af0602820acd3c4256bede05369c10210e63",
+  "checks": {
+   "ecdsaP384Valid": true,
+   "hybridBindingValid": true,
+   "dualMatchValid": true,
+   "icPinValid": true,
+   "timeWindowValid": true,
+   "zkRollupSettled": false
+  }
+ }
+}

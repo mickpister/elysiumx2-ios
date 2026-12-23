@@ -6,7 +6,7 @@ Cross-platform browser for Windows, macOS, and Android with the embedded Elysium
 
 The engine follows the **1 + 5 + 55 + 2** architecture: one orchestrator, five stages (Perceive, Integrate, Reason, Generate, Reflect), 55 recursive channels, and two capstones (Compounded Recursive Compression and Reverse Coordination).
 
-Public DNS resolvers resolve domain names to IP addresses and may filter ad or tracker domains. Live web search fetches current results, resolves the result hosts through the 15-resolver engine, and scores those pages with the 1+5+55+2 index: BM25, semantic similarity, a Gopher-style directory, and predictive autocomplete. `elysium://model` shows the live execution trace of the orchestrator, five stages, 55 channels, and both capstones. Green Lock clients accept both `elysiumx2-pqc-v1` and `elysiumx2-pqc-v2` discovery documents from the server-side wrapper. Clicking the address-bar lock opens a coherence dropdown for the 3-tier check: TLS and the PQC handshake, the endpoint Cert-Firewall with the 15-resolver DNS TXT quorum, and the optional IPFS cybersecurity lock when `ipfs_cid` is published.
+Public DNS resolvers resolve domain names to IP addresses and may filter ad or tracker domains. Live web search fetches current results, resolves the result hosts through the 15-resolver engine, and scores those pages with the 1+5+55+2 index: BM25, semantic similarity, a Gopher-style directory, and predictive autocomplete. `elysium://model` shows the live execution trace of the orchestrator, five stages, 55 channels, and both capstones. An optional, additive DNIS (Distributed Address Network ID) layer resolves pure distributed network IDs of the form `<label>.<14-char-Base58-ID>` over `https://`, `gopher://`, `elysium-irc://` and `dnis://`, verifies Internal High-Level ZK-TLS certificates locally against the Dec 23, 2026 Genesis Anchor to show a Green, Amber, or Red padlock, and offers an optional DNIS daemon with zero-IP-leak reconnect plus a guided 6-step BusyBox container onboarding with localhost SSH credentials, managed from the `elysium://dnis` page; see [ElysiumX² DNIS Container](https://github.com/mickpister/elysiumx2-dnis-container). Green Lock clients accept both `elysiumx2-pqc-v1` and `elysiumx2-pqc-v2` discovery documents from the server-side wrapper. Clicking the address-bar lock opens a coherence dropdown for the 3-tier check: TLS and the PQC handshake, the endpoint Cert-Firewall with the 15-resolver DNS TXT quorum, and the optional IPFS cybersecurity lock when `ipfs_cid` is published.
 
 Desktop crawl sockets resolve through the 15-resolver engine and keep TLS SNI on the original hostname. Electron page loads use the DoH endpoints from that resolver pool. Android intercepts GET and HEAD requests with OkHttp, resolves them through the same 15 resolvers, and strips `X-Client-Data` and cross-origin `Referer` before egress.
 
@@ -55,6 +55,7 @@ npm run desktop:pack
 - `elysium://dns`
 - `elysium://shield`
 - `elysium://pqc`
+- `elysium://dnis`
 - `elysium://vault`
 
 ## iOS

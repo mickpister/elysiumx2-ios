@@ -30,6 +30,7 @@
 		A100000000000000000000B2 /* Schnorr.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Schnorr.swift; sourceTree = "<group>"; };
 		A100000000000000000000B3 /* DnsAnchor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DnsAnchor.swift; sourceTree = "<group>"; };
 		A100000000000000000000B4 /* Sha256.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sha256.swift; sourceTree = "<group>"; };
+		A100000000000000000000D4 /* DnisNetwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DnisNetwork.swift; sourceTree = "<group>"; };
 		A100000000000000000000B5 /* IpfsLock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IpfsLock.swift; sourceTree = "<group>"; };
 		A100000000000000000000B6 /* CertbotWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CertbotWire.swift; sourceTree = "<group>"; };
 		A100000000000000000000D1 /* MetadataCorrelationEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetadataCorrelationEngine.swift; sourceTree = "<group>"; };
@@ -66,6 +67,7 @@
 		A100000000000000000000C3 /* DnsAnchor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B3 /* DnsAnchor.swift */; };
 		A100000000000000000000C4 /* Sha256.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B4 /* Sha256.swift */; };
 		A100000000000000000000C5 /* IpfsLock.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B5 /* IpfsLock.swift */; };
+		A100000000000000000000D5 /* DnisNetwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000D4 /* DnisNetwork.swift */; };
 		A100000000000000000000C6 /* CertbotWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B6 /* CertbotWire.swift */; };
 		A100000000000000000000C7 /* OrganicCrawler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B7 /* OrganicCrawler.swift */; };
 		A10000000000000000000016 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000006 /* Assets.xcassets */; };
@@ -100,6 +102,7 @@
 				A100000000000000000000C3 /* DnsAnchor.swift in Sources */,
 				A100000000000000000000C4 /* Sha256.swift in Sources */,
 				A100000000000000000000C5 /* IpfsLock.swift in Sources */,
+				A100000000000000000000D5 /* DnisNetwork.swift in Sources */,
 				A100000000000000000000C6 /* CertbotWire.swift in Sources */,
 				A100000000000000000000C7 /* OrganicCrawler.swift in Sources */,
 				A100000000000000000000E3 /* IncrementalIrIndex.swift in Sources */,
@@ -153,6 +156,7 @@
 				A100000000000000000000B3 /* DnsAnchor.swift */,
 				A100000000000000000000B4 /* Sha256.swift */,
 				A100000000000000000000B5 /* IpfsLock.swift */,
+				A100000000000000000000D4 /* DnisNetwork.swift */,
 				A100000000000000000000B6 /* CertbotWire.swift */,
 				A100000000000000000000B7 /* OrganicCrawler.swift */,
 				A100000000000000000000D1 /* MetadataCorrelationEngine.swift */,

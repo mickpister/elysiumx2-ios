@@ -483,6 +483,7 @@ struct BrowserView: View {
                             menuRow(isDark ? "☀ Light Mode" : "🌙 Dark Mode") { toggleTheme(); menuOpen = false }
                             menuRow("Password Vault") { vaultOpen = true; menuOpen = false }
                             menuRow("PQC Security & Lock") { model.openInternal("elysium://pqc"); menuOpen = false }
+                            menuRow("DNIS Distributed Network & BusyBox") { model.openInternal("elysium://dnis"); menuOpen = false }
                             menuRow("15-DNS Resolvers") { model.openInternal("elysium://dns"); menuOpen = false }
                             menuRow("Tracker Shield") { model.openInternal("elysium://shield"); menuOpen = false }
                             menuRow("Cookie Vault") { model.openInternal("elysium://cookies"); menuOpen = false }
@@ -1053,12 +1054,20 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
                 MetadataCorrelationEngine.shared.recordSearchHistory(trimmed, privateMode: priv)
             }
         }
+        // Additive DNIS: pure distributed network IDs (<label>.<14-char-Base58-ID>) over
+        // https://, gopher://, elysium-irc://, dnis:// or bare form never touch clearnet DNS.
+        if DnisAddress.parse(trimmed) != nil {
+            pendingDomainFallbackQuery = nil
+            openDnis(trimmed)
+            return
+        }
         switch ElysiumCore.classifyInput(trimmed) {
         case .internalPage(let url):
             pendingDomainFallbackQuery = nil
             openInternal(url)
         case .gopher(let url):
             pendingDomainFallbackQuery = nil
+            if DnisAddress.parse(url) != nil { openDnis(url); return }
             openGopher(url)
         case .blocked(let reason):
             pendingDomainFallbackQuery = nil
@@ -1159,6 +1168,32 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
                 }
             }
         }
+    }
+
+    /// Additive DNIS navigation: renders the distributed address locally (fail-closed when the
+    /// optional DNIS daemon is off/offline) and shows the Internal High-Level ZK-TLS padlock.
+    func openDnis(_ raw: String) {
+        searchGeneration += 1
+        isSearching = false
+        isSearchView = false
+        omnibox = raw
+        pageURL = raw
+        let rendered = DnisSiteRenderer.statusHtml(address: raw)
+        currentHost = DnisAddress.parse(raw)?.canonical ?? ""
+        refreshDnisLock(raw)
+        webView.loadHTMLString(page(rendered.title, rendered.body), baseURL: URL(string: "https://elysium.local/"))
+    }
+
+    private func refreshDnisLock(_ raw: String) {
+        guard let pad = DnisPadlock.evaluate(address: raw) else { return }
+        var inspection = LockInspection(
+            mode: "DNIS_ZK_TLS", lock: pad.lockState, fingerprint: pad.certFingerprint, tlsVersion: "Internal High-Level ZK-TLS",
+            layer: "DNIS Internal High-Level ZK-TLS", warning: pad.lockState == "red" ? pad.reason : nil, wrapperRepo: nil,
+            title: "DNIS ZK-TLS · \(pad.distributedId)", suite: nil, endToEnd: pad.lockState == "green"
+        )
+        inspection.reason = pad.reason
+        inspection.genesis = DnisGenesis.verifyCanonical() ? "Dec 23, 2026 Genesis Anchor verified offline" : "Genesis Anchor mismatch"
+        lock = inspection
     }
 
     func openInternal(_ url: String) {
@@ -1333,7 +1368,18 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
             }
             if url.scheme?.lowercased() == "gopher" {
                 decisionHandler(.cancel)
+                if DnisAddress.parse(url.absoluteString) != nil { openDnis(url.absoluteString); return }
                 openGopher(url.absoluteString)
+                return
+            }
+            if let scheme = url.scheme?.lowercased(), (scheme == "dnis" || scheme == "elysium-irc"), DnisAddress.parse(url.absoluteString) != nil {
+                decisionHandler(.cancel)
+                openDnis(url.absoluteString)
+                return
+            }
+            if url.scheme?.lowercased() == "https", DnisAddress.parse(url.absoluteString) != nil {
+                decisionHandler(.cancel)
+                openDnis(url.absoluteString)
                 return
             }
             if shield.blocked(url) {
@@ -1582,6 +1628,14 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
         }
         if url.contains("elysium://pqc") || url.contains("elysium://security") {
             return page("PQC Security & Lock", renderPqcSecurity())
+        }
+        if url.contains("elysium://dnis") {
+            DnisOnboardingSession.shared.handle(url: url)
+            let daemon = DnisDaemonController.shared
+            if daemon.enabled, daemon.reconnectState == "OFFLINE", daemon.localState != nil, !url.contains("offline=1"), !url.contains("daemon=off") {
+                daemon.resume(onlinePeerCount: 0)
+            }
+            return page("DNIS Distributed Network", DnisOnboardingSession.shared.renderHtml(currentAddress: nil))
         }
         if url.contains("elysium://cookies") {
             return page("Cookie Vault", """

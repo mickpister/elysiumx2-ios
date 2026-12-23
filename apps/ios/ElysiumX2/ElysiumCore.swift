@@ -571,6 +571,8 @@ final class ElysiumCore {
         }
         guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased() else { return false }
         if blockedURLSchemes.contains(scheme) { return false }
+        // Additive DNIS schemes: allowed only when they carry a valid distributed network ID.
+        if scheme == "dnis" || scheme == "elysium-irc" { return DnisAddress.parse(trimmed) != nil }
         return scheme == "https" || scheme == "http" || scheme == "gopher" || scheme == "elysium" || scheme == "elysiumhttps" || scheme == "elysiumhttp"
     }
 

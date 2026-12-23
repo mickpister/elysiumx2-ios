@@ -1,0 +1,2423 @@
+import Foundation
+
+// MARK: - ElysiumX² DNIS (Distributed Address Network ID) — additive iOS integration
+//
+// Synchronized with macOS, Windows, and Android, and byte-compatible with the reference
+// engine in mickpister/elysiumx2-dnis-container (commit f46ea9e):
+//   * Distributed address parser for <label>.<14-char-Base58-ID> over https://, gopher://,
+//     elysium-irc:// and dnis:// (pure distributed network IDs, no ICANN TLD).
+//   * Canonical offline-verifiable Dec 23, 2026 Genesis Anchor (zero persistent nodes).
+//   * Native Internal High-Level ZK-TLS Green / Amber / Red padlock verifier.
+//   * Optional DNIS daemon + zero-IP-leak intermittent reconnect state machine.
+//   * Guided 6-step in-browser onboarding + complete BusyBox localhost SSH credential pack.
+//
+// This layer is purely additive: the existing PQC one-way overlay, Certbot lock tiers,
+// password vault, and normal web surfing are untouched.
+
+enum DnisHex {
+    static func encode(_ bytes: [UInt8]) -> String {
+        let table = Array("0123456789abcdef".utf8)
+        var out = [UInt8]()
+        out.reserveCapacity(bytes.count * 2)
+        for b in bytes {
+            out.append(table[Int(b >> 4)])
+            out.append(table[Int(b & 0x0f)])
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    static func decode(_ hex: String) -> [UInt8]? {
+        let chars = Array(hex.utf8)
+        if chars.count % 2 != 0 { return nil }
+        func nib(_ c: UInt8) -> UInt8? {
+            switch c {
+            case 0x30...0x39: return c - 0x30
+            case 0x61...0x66: return c - 0x61 + 10
+            case 0x41...0x46: return c - 0x41 + 10
+            default: return nil
+            }
+        }
+        var out = [UInt8]()
+        out.reserveCapacity(chars.count / 2)
+        var i = 0
+        while i < chars.count {
+            guard let hi = nib(chars[i]), let lo = nib(chars[i + 1]) else { return nil }
+            out.append((hi << 4) | lo)
+            i += 2
+        }
+        return out
+    }
+}
+
+enum DnisPrimitives {
+    static func sha3_256(_ data: [UInt8]) -> [UInt8] { Keccak.sha3_256(data) }
+    static func sha512(_ data: [UInt8]) -> [UInt8] { [UInt8](Sha512.hash(Data(data))) }
+    static func sha512Squared(_ data: [UInt8]) -> [UInt8] { sha512(sha512(data)) }
+    static func sha256(_ data: [UInt8]) -> [UInt8] { [UInt8](Sha256.hash(Data(data))) }
+
+    /// Constant-time equality; length mismatch fails closed.
+    static func constantTimeEqual(_ a: [UInt8], _ b: [UInt8]) -> Bool {
+        if a.count != b.count { return false }
+        var diff: UInt8 = 0
+        for i in 0..<a.count { diff |= a[i] ^ b[i] }
+        return diff == 0
+    }
+
+    static func constantTimeEqualHex(_ a: String, _ b: String) -> Bool {
+        guard let x = DnisHex.decode(a), let y = DnisHex.decode(b) else { return false }
+        return constantTimeEqual(x, y)
+    }
+
+    /// 2-byte big-endian length-prefixed framing.
+    static func lp16(_ input: [UInt8]) -> [UInt8] {
+        precondition(input.count <= 0xffff)
+        return [UInt8(input.count >> 8), UInt8(input.count & 0xff)] + input
+    }
+
+    static func lp16(_ input: String) -> [UInt8] { lp16(Array(input.utf8)) }
+
+    /// Domain-separated SHA3-256: SHA3-256(lp16(tag) || lp16(p1) || ...).
+    static func domainHash(_ tag: String, _ parts: [[UInt8]]) -> [UInt8] {
+        var chunks = lp16(tag)
+        for p in parts { chunks += lp16(p) }
+        return sha3_256(chunks)
+    }
+
+    static func domainHash(_ tag: String, _ parts: [String]) -> [UInt8] {
+        domainHash(tag, parts.map { Array($0.utf8) })
+    }
+
+    static func hmacSha3_256(key: [UInt8], data: [UInt8]) -> [UInt8] {
+        [UInt8](VaultCrypto.hmacSHA3(key: Data(key), data: Data(data)))
+    }
+
+    /// HKDF-SHA3-256 (RFC 5869) with salt = SHA3-256("ElysiumX2/HKDF-Salt/<tag>").
+    static func hkdfSha3_256(ikm: [UInt8], tag: String, context: [UInt8], length: Int) -> [UInt8] {
+        let salt = sha3_256(Array("ElysiumX2/HKDF-Salt/\(tag)".utf8))
+        let prk = hmacSha3_256(key: salt, data: ikm)
+        let info = lp16(tag) + context
+        var out = [UInt8]()
+        var prev = [UInt8]()
+        var counter: UInt8 = 1
+        while out.count < length {
+            prev = hmacSha3_256(key: prk, data: prev + info + [counter])
+            out += prev
+            counter += 1
+        }
+        return Array(out.prefix(length))
+    }
+
+    static func randomBytes(_ count: Int) -> [UInt8] { [UInt8](VaultCrypto.random(count)) }
+
+    static func nowMs() -> Int64 { Int64((Date().timeIntervalSince1970 * 1000).rounded()) }
+}
+
+enum DnisBase58 {
+    static let alphabet = Array("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
+
+    static func encode(_ bytes: [UInt8]) -> String {
+        if bytes.isEmpty { return "" }
+        var zeros = 0
+        while zeros < bytes.count && bytes[zeros] == 0 { zeros += 1 }
+        var digits: [Int] = [] // little-endian base58 digits
+        for b in bytes {
+            var carry = Int(b)
+            for i in 0..<digits.count {
+                carry += digits[i] << 8
+                digits[i] = carry % 58
+                carry /= 58
+            }
+            while carry > 0 {
+                digits.append(carry % 58)
+                carry /= 58
+            }
+        }
+        var out = String(repeating: "1", count: zeros)
+        for d in digits.reversed() { out.append(alphabet[d]) }
+        return out
+    }
+}
+
+// MARK: - Distributed address parsing
+
+struct DnisParsedAddress: Equatable {
+    let raw: String
+    let canonical: String
+    let label: String
+    let nodeIdB58: String
+    /// https | gopher | elysium-irc | dnis
+    let scheme: String
+    let pathAndRest: String
+}
+
+enum DnisAddress {
+    static let schemes = ["https", "gopher", "elysium-irc", "dnis"]
+
+    static func isValidLabel(_ label: String) -> Bool {
+        let c = Array(label.utf8)
+        guard c.count >= 1 && c.count <= 32 else { return false }
+        func alnum(_ x: UInt8) -> Bool { (x >= 0x61 && x <= 0x7a) || (x >= 0x30 && x <= 0x39) }
+        if !alnum(c[0]) { return false }
+        if c.count >= 2 && !alnum(c[c.count - 1]) { return false }
+        for x in c where !(alnum(x) || x == 0x2d) { return false }
+        return true
+    }
+
+    static func isBase58_14(_ s: String) -> Bool {
+        let c = Array(s.utf8)
+        guard c.count == 14 else { return false }
+        for x in c {
+            let ok = (x >= 0x31 && x <= 0x39) || (x >= 0x41 && x <= 0x48) || (x >= 0x4a && x <= 0x4e)
+                || (x >= 0x50 && x <= 0x5a) || (x >= 0x61 && x <= 0x6b) || (x >= 0x6d && x <= 0x7a)
+            if !ok { return false }
+        }
+        return true
+    }
+
+    /// Canonical distributed address <label>.<14-char-base58>. Label is lowercased; Base58 keeps case.
+    static func normalizeDistributedId(_ distributedId: String) -> String? {
+        let raw = distributedId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let dot = raw.firstIndex(of: ".") else { return nil }
+        if dot == raw.startIndex || raw.index(after: dot) == raw.endIndex { return nil }
+        let label = String(raw[..<dot]).lowercased()
+        let node = String(raw[raw.index(after: dot)...])
+        guard isValidLabel(label), isBase58_14(node) else { return nil }
+        return "\(label).\(node)"
+    }
+
+    static func parse(_ input: String) -> DnisParsedAddress? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        var scheme = "dnis"
+        var rest = trimmed
+        var explicitScheme = false
+        for s in schemes where lower.hasPrefix("\(s)://") {
+            scheme = s
+            rest = String(trimmed.dropFirst(s.count + 3))
+            explicitScheme = true
+            break
+        }
+        if !explicitScheme && lower.contains("://") { return nil }
+        var hostPart = rest
+        var pathAndRest = ""
+        if let idx = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) {
+            hostPart = String(rest[..<idx])
+            pathAndRest = String(rest[idx...])
+        }
+        if let colon = hostPart.firstIndex(of: ":") {
+            let port = String(hostPart[hostPart.index(after: colon)...])
+            guard !port.isEmpty, port.allSatisfy({ $0.isNumber }) else { return nil }
+            hostPart = String(hostPart[..<colon])
+        }
+        guard let canonical = normalizeDistributedId(hostPart) else { return nil }
+        let dot = canonical.firstIndex(of: ".")!
+        return DnisParsedAddress(
+            raw: input,
+            canonical: canonical,
+            label: String(canonical[..<dot]),
+            nodeIdB58: String(canonical[canonical.index(after: dot)...]),
+            scheme: scheme,
+            pathAndRest: pathAndRest
+        )
+    }
+}
+
+// MARK: - PCHMessageStart dual-match magic
+
+enum DnisNamespace: String {
+    case web = "dnis-web"
+    case mail = "dnis-mail"
+    case repo = "dnis-repo"
+    case irc = "elysium-irc"
+    case rollup = "dnis-rollup"
+    case bridge = "dnis-bridge"
+    case index = "dnis-index"
+    case transport = "dnis-transport"
+    case gopher = "dnis-gopher"
+
+    var code: UInt8 {
+        switch self {
+        case .web: return 0x01
+        case .mail: return 0x02
+        case .repo: return 0x03
+        case .irc: return 0x04
+        case .rollup: return 0x05
+        case .bridge: return 0x06
+        case .index: return 0x07
+        case .transport: return 0x08
+        case .gopher: return 0x09
+        }
+    }
+
+    /// Namespace used by each browser scheme.
+    static func forScheme(_ scheme: String) -> DnisNamespace {
+        switch scheme {
+        case "gopher": return .gopher
+        case "elysium-irc": return .irc
+        default: return .web
+        }
+    }
+}
+
+struct DnisSwarmConfig: Equatable {
+    var mode: String = "public"
+    var networkName: String = "elysiumx2-dnis-mainnet"
+    var admissionKey: String = ""
+    static let publicSwarm = DnisSwarmConfig()
+}
+
+struct DnisDualMatchBundle {
+    let pchGlobal: [UInt8]
+    let pchName: [UInt8]
+    let pchLiteral: [UInt8]
+    let dualBind: [UInt8]
+    let configDigest: [UInt8]
+}
+
+enum DnisPch {
+    static let seed = "ElysiumX2/DNIS/PCHMessageStart/v1"
+    static let defaultSuiteId = "0x0001-ed25519-mldsa65"
+
+    static func computePchGlobal(_ swarm: DnisSwarmConfig = .publicSwarm, _ namespace: DnisNamespace) -> [UInt8] {
+        var out = DnisPrimitives.sha3_256(Array(seed.utf8))
+        let pinHash = DnisPrimitives.sha3_256(Array(swarm.admissionKey.utf8))
+        let networkId = Array(DnisPrimitives.sha3_256(Array("ElysiumX2/DNIS/network".utf8) + DnisPrimitives.lp16(swarm.networkName) + pinHash).prefix(8))
+        let nsTag = Array(DnisPrimitives.sha3_256(Array("ElysiumX2/DNIS/namespace".utf8) + DnisPrimitives.lp16(namespace.rawValue)).prefix(4))
+        for i in 0..<8 {
+            out[i] ^= networkId[i]
+            out[16 + i] ^= networkId[i]
+        }
+        for i in 0..<4 {
+            out[8 + i] ^= nsTag[i]
+            out[28 + i] ^= nsTag[i]
+        }
+        out[12] ^= namespace.code
+        return out
+    }
+
+    static func computePchName(_ distributedId: String) -> [UInt8]? {
+        guard let canonical = DnisAddress.normalizeDistributedId(distributedId) else { return nil }
+        return Array(DnisPrimitives.sha512Squared(Array("ElysiumX2/DNIS/PCHName/v1".utf8) + DnisPrimitives.lp16(canonical)).prefix(32))
+    }
+
+    static func computePchLiteral(_ distributedId: String) -> [UInt8]? {
+        guard let canonical = DnisAddress.normalizeDistributedId(distributedId) else { return nil }
+        let ascii = Array(canonical.utf8)
+        if ascii.count <= 31 {
+            var out = [UInt8](repeating: 0, count: 32)
+            for (i, b) in ascii.enumerated() { out[i] = b }
+            out[31] = UInt8(ascii.count)
+            return out
+        }
+        return [0xff] + Array(DnisPrimitives.sha3_256(ascii).prefix(31))
+    }
+
+    static func computeConfigDigest(_ swarm: DnisSwarmConfig, _ namespace: DnisNamespace, _ suiteId: String) -> [UInt8] {
+        DnisPrimitives.domainHash("ElysiumX2/DNIS/ConfigDigest/v1", [
+            Array(swarm.mode.utf8), Array(swarm.networkName.utf8), DnisPrimitives.sha3_256(Array(swarm.admissionKey.utf8)),
+            Array(namespace.rawValue.utf8), Array(suiteId.utf8)
+        ])
+    }
+
+    static func computeDualMatchBundle(
+        swarm: DnisSwarmConfig = .publicSwarm,
+        namespace: DnisNamespace = .web,
+        distributedId: String,
+        icFingerprint: [UInt8],
+        suiteId: String = defaultSuiteId
+    ) -> DnisDualMatchBundle? {
+        guard icFingerprint.count == 64,
+              let pchName = computePchName(distributedId),
+              let pchLiteral = computePchLiteral(distributedId) else { return nil }
+        let pchGlobal = computePchGlobal(swarm, namespace)
+        let dualBind = DnisPrimitives.domainHash("ElysiumX2/DNIS/DualBind/v1", [pchGlobal, pchName, pchLiteral, icFingerprint])
+        return DnisDualMatchBundle(
+            pchGlobal: pchGlobal,
+            pchName: pchName,
+            pchLiteral: pchLiteral,
+            dualBind: dualBind,
+            configDigest: computeConfigDigest(swarm, namespace, suiteId)
+        )
+    }
+}
+
+// MARK: - Genesis Anchor (Dec 23, 2026)
+
+struct DnisGenesisBundle: Equatable {
+    let statement: String
+    let pchGlobalHex: String
+    let h1Hex: String
+    let genesisAnchorHex: String
+    let merkleGenesisRootHex: String
+}
+
+struct DnisGenesisVerification {
+    let valid: Bool
+    let reason: String
+}
+
+enum DnisGenesis {
+    static let statement = "The Times 23/Dec/2026 UK's tech and law sectors boom on AI — while cutting 34,000 jobs"
+    /// Canonical public-swarm constants (pinned; recomputed and cross-checked by verifyCanonical).
+    static let anchorHex = "758f9ff3fe21303b1648d8915d4a2d53df997897338aa77034feeaee24fc3d166fedd5823dcb4eb2772636e42dd62de6bf8145316a6b7509821cae5120a76adf"
+    static let merkleRootHex = "244c56e91ed646f48a0dc4e945d8cfd1c68ea9e67f1ba660d71028a6c1709eae"
+
+    /// H1 = SHA-512(PCH_GLOBAL); GENESIS_ANCHOR = SHA-512(SHA-512(H1 || UTF8(statement))); MERKLE_GENESIS_ROOT = SHA-256(GENESIS_ANCHOR).
+    static func derive(pchGlobal: [UInt8], statement: String = DnisGenesis.statement) -> DnisGenesisBundle? {
+        guard pchGlobal.count == 32 else { return nil }
+        let h1 = DnisPrimitives.sha512(pchGlobal)
+        let anchor = DnisPrimitives.sha512Squared(h1 + Array(statement.utf8))
+        let root = DnisPrimitives.sha256(anchor)
+        return DnisGenesisBundle(
+            statement: statement,
+            pchGlobalHex: DnisHex.encode(pchGlobal),
+            h1Hex: DnisHex.encode(h1),
+            genesisAnchorHex: DnisHex.encode(anchor),
+            merkleGenesisRootHex: DnisHex.encode(root)
+        )
+    }
+
+    static func deriveSwarm(_ swarm: DnisSwarmConfig = .publicSwarm, statement: String = DnisGenesis.statement) -> DnisGenesisBundle {
+        derive(pchGlobal: DnisPch.computePchGlobal(swarm, .rollup), statement: statement)!
+    }
+
+    static func verify(
+        pchGlobal: [UInt8],
+        presentedGenesisAnchorHex: String,
+        presentedMerkleGenesisRootHex: String? = nil,
+        statement: String = DnisGenesis.statement
+    ) -> DnisGenesisVerification {
+        guard let derived = derive(pchGlobal: pchGlobal, statement: statement) else {
+            return DnisGenesisVerification(valid: false, reason: "Expected 32-byte PCH_GLOBAL for Genesis Anchor")
+        }
+        guard DnisHex.decode(presentedGenesisAnchorHex) != nil else {
+            return DnisGenesisVerification(valid: false, reason: "Malformed genesisAnchorHex")
+        }
+        if !DnisPrimitives.constantTimeEqualHex(presentedGenesisAnchorHex, derived.genesisAnchorHex) {
+            return DnisGenesisVerification(valid: false, reason: "GENESIS_ANCHOR_MISMATCH: single-bit or statement/PCH_GLOBAL tamper detected")
+        }
+        if let root = presentedMerkleGenesisRootHex,
+           !DnisPrimitives.constantTimeEqualHex(root, derived.merkleGenesisRootHex) {
+            return DnisGenesisVerification(valid: false, reason: "MERKLE_GENESIS_ROOT_MISMATCH: Leaf 0 root does not match SHA-256(GENESIS_ANCHOR)")
+        }
+        return DnisGenesisVerification(valid: true, reason: "Immutable Dec 23, 2026 Genesis Anchor verified offline (zero persistent nodes required)")
+    }
+
+    /// Offline canonical verification against the pinned constants (no peers, no registry).
+    static func verifyCanonical(anchorHex presented: String = DnisGenesis.anchorHex, merkleRootHex root: String? = DnisGenesis.merkleRootHex) -> Bool {
+        let g = deriveSwarm()
+        guard g.genesisAnchorHex == anchorHex, g.merkleGenesisRootHex == merkleRootHex else { return false }
+        return verify(pchGlobal: DnisPch.computePchGlobal(.publicSwarm, .rollup), presentedGenesisAnchorHex: presented, presentedMerkleGenesisRootHex: root).valid
+    }
+}
+
+// MARK: - Hybrid Ed25519 + ML-DSA-65 binding envelope (reference primitives.ts)
+
+struct DnisHybridSignature: Equatable {
+    var suiteId: String
+    var classicalSigBase64: String
+    var pqcTranscriptTagHex: String
+    var pqcPublicKeyHex: String
+
+    init(suiteId: String, classicalSigBase64: String, pqcTranscriptTagHex: String, pqcPublicKeyHex: String) {
+        self.suiteId = suiteId
+        self.classicalSigBase64 = classicalSigBase64
+        self.pqcTranscriptTagHex = pqcTranscriptTagHex
+        self.pqcPublicKeyHex = pqcPublicKeyHex
+    }
+
+    init?(json: [String: Any]) {
+        guard let s = json["suiteId"] as? String,
+              let c = json["classicalSigBase64"] as? String,
+              let t = json["pqcTranscriptTagHex"] as? String,
+              let p = json["pqcPublicKeyHex"] as? String else { return nil }
+        self.init(suiteId: s, classicalSigBase64: c, pqcTranscriptTagHex: t, pqcPublicKeyHex: p)
+    }
+}
+
+struct DnisHybridKeyPair {
+    var suiteId: String
+    var classicalPublicKeyPem: String
+    var seed: [UInt8] // Ed25519 32-byte seed (kept inside the browser keystore)
+    var pqcPublicKeyHex: String
+    var pqcSecretSeedHex: String
+}
+
+enum DnisPem {
+    static func der(_ pem: String) -> [UInt8]? {
+        let body = pem
+            .replacingOccurrences(of: "-----BEGIN PUBLIC KEY-----", with: "")
+            .replacingOccurrences(of: "-----END PUBLIC KEY-----", with: "")
+            .replacingOccurrences(of: "-----BEGIN PRIVATE KEY-----", with: "")
+            .replacingOccurrences(of: "-----END PRIVATE KEY-----", with: "")
+            .filter { !$0.isWhitespace }
+        guard let d = Data(base64Encoded: body) else { return nil }
+        return [UInt8](d)
+    }
+
+    static func wrap(_ der: [UInt8], label: String) -> String {
+        let b64 = Data(der).base64EncodedString()
+        var lines: [String] = []
+        var idx = b64.startIndex
+        while idx < b64.endIndex {
+            let end = b64.index(idx, offsetBy: 64, limitedBy: b64.endIndex) ?? b64.endIndex
+            lines.append(String(b64[idx..<end]))
+            idx = end
+        }
+        return "-----BEGIN \(label)-----\n" + lines.joined(separator: "\n") + "\n-----END \(label)-----\n"
+    }
+
+    static let ed25519SpkiPrefix: [UInt8] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]
+    static let ed25519Pkcs8Prefix: [UInt8] = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20]
+
+    static func ed25519PublicPem(_ pub: [UInt8]) -> String { wrap(ed25519SpkiPrefix + pub, label: "PUBLIC KEY") }
+    static func ed25519PrivatePem(seed: [UInt8]) -> String { wrap(ed25519Pkcs8Prefix + seed, label: "PRIVATE KEY") }
+
+    static func ed25519PublicRaw(_ pem: String) -> [UInt8]? {
+        guard let der = der(pem), der.count == 44, Array(der.prefix(12)) == ed25519SpkiPrefix else { return nil }
+        return Array(der.suffix(32))
+    }
+
+    static func ed25519Seed(_ pem: String) -> [UInt8]? {
+        guard let der = der(pem), der.count == 48, Array(der.prefix(16)) == ed25519Pkcs8Prefix else { return nil }
+        return Array(der.suffix(32))
+    }
+}
+
+// MARK: - Ed25519 (RFC 8032) key generation + signing, built on the existing verifier field math
+
+enum DnisEd25519 {
+    private static let p = BigUInt(hex: "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed")
+    private static let l = BigUInt(hex: "1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed")
+    private static let d = BigUInt(hex: "52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3")
+    private static let bx = BigUInt(hex: "216936d3cd6e53fec0a4e231fdd6dc5c692cc7609525a7b2c9562d608f25d51a")
+    private static let by = BigUInt(hex: "6666666666666666666666666666666666666666666666666666666666666658")
+
+    private struct Point { var x: BigUInt; var y: BigUInt; var z: BigUInt; var t: BigUInt }
+
+    private static func base() -> Point { Point(x: bx, y: by, z: BigUInt(1), t: (bx * by).mod(p)) }
+    private static func neutral() -> Point { Point(x: .zero, y: BigUInt(1), z: BigUInt(1), t: .zero) }
+
+    private static func modSub(_ a: BigUInt, _ b: BigUInt) -> BigUInt {
+        let x = a.mod(p)
+        let y = b.mod(p)
+        return x >= y ? x - y : (x + p) - y
+    }
+
+    private static func add(_ p1: Point, _ p2: Point) -> Point {
+        let a = modSub(p1.y, p1.x) * modSub(p2.y, p2.x)
+        let b = (p1.y + p1.x).mod(p) * (p2.y + p2.x).mod(p)
+        let c = (p1.t * ((d * BigUInt(2)).mod(p))).mod(p) * p2.t
+        let dd = (p1.z * BigUInt(2)).mod(p) * p2.z
+        let e = modSub(b, a.mod(p))
+        let f = modSub(dd, c)
+        let g = (dd + c).mod(p)
+        let h = (b + a.mod(p)).mod(p)
+        return Point(x: (e * f).mod(p), y: (g * h).mod(p), z: (f * g).mod(p), t: (e * h).mod(p))
+    }
+
+    private static func scalarmult(_ scalar: BigUInt, _ point: Point) -> Point {
+        var result = neutral()
+        var addend = point
+        var k = scalar
+        while !k.isZero {
+            if k.isOdd { result = add(result, addend) }
+            addend = add(addend, addend)
+            k = k.shr1()
+        }
+        return result
+    }
+
+    private static func powMod(_ base: BigUInt, _ exp: BigUInt, _ mod: BigUInt) -> BigUInt {
+        var result = BigUInt(1)
+        var b = base.mod(mod)
+        var e = exp
+        while !e.isZero {
+            if e.isOdd { result = (result * b).mod(mod) }
+            b = (b * b).mod(mod)
+            e = e.shr1()
+        }
+        return result
+    }
+
+    private static func encode(_ pt: Point) -> [UInt8] {
+        let zinv = powMod(pt.z, p - BigUInt(2), p)
+        let x = (pt.x * zinv).mod(p)
+        let y = (pt.y * zinv).mod(p)
+        var out = leBytes(y, 32)
+        if x.isOdd { out[31] |= 0x80 }
+        return out
+    }
+
+    static func leBytes(_ v: BigUInt, _ length: Int) -> [UInt8] {
+        var out = [UInt8](repeating: 0, count: length)
+        for (i, limb) in v.limbs.enumerated() {
+            for j in 0..<4 {
+                let idx = i * 4 + j
+                if idx < length { out[idx] = UInt8((limb >> (8 * UInt32(j))) & 0xff) }
+            }
+        }
+        return out
+    }
+
+    static func leInt(_ bytes: [UInt8]) -> BigUInt { BigUInt(bytes: bytes.reversed()) }
+
+    private static func clamp(_ h: [UInt8]) -> BigUInt {
+        var a = Array(h.prefix(32))
+        a[0] &= 248
+        a[31] &= 127
+        a[31] |= 64
+        return leInt(a)
+    }
+
+    static func publicKey(seed: [UInt8]) -> [UInt8] {
+        let h = DnisPrimitives.sha512(seed)
+        return encode(scalarmult(clamp(h), base()))
+    }
+
+    static func generateSeed() -> [UInt8] { DnisPrimitives.randomBytes(32) }
+
+    static func sign(message: [UInt8], seed: [UInt8]) -> [UInt8] {
+        let h = DnisPrimitives.sha512(seed)
+        let a = clamp(h)
+        let prefix = Array(h.suffix(32))
+        let pub = encode(scalarmult(a, base()))
+        let r = leInt(DnisPrimitives.sha512(prefix + message)).mod(l)
+        let rEnc = encode(scalarmult(r, base()))
+        let k = leInt(DnisPrimitives.sha512(rEnc + pub + message)).mod(l)
+        let s = (r + (k * a).mod(l)).mod(l)
+        return rEnc + leBytes(s, 32)
+    }
+
+    static func verify(publicKey: [UInt8], message: [UInt8], signature: [UInt8]) -> Bool {
+        Ed25519.verify(publicKey: Data(publicKey), message: Data(message), signature: Data(signature))
+    }
+}
+
+enum DnisHybrid {
+    static func generateKeyPair(suiteId: String = DnisPch.defaultSuiteId) -> DnisHybridKeyPair {
+        let seed = DnisEd25519.generateSeed()
+        let pubPem = DnisPem.ed25519PublicPem(DnisEd25519.publicKey(seed: seed))
+        let pqcSeed = DnisPrimitives.randomBytes(48)
+        let pqcPub = DnisPrimitives.domainHash("ElysiumX2/PQC/ML-DSA-65/PK", [Array(suiteId.utf8), pqcSeed, Array(pubPem.utf8)])
+        return DnisHybridKeyPair(suiteId: suiteId, classicalPublicKeyPem: pubPem, seed: seed, pqcPublicKeyHex: DnisHex.encode(pqcPub), pqcSecretSeedHex: DnisHex.encode(pqcSeed))
+    }
+
+    static func sign(_ message: [UInt8], keyPair: DnisHybridKeyPair) -> DnisHybridSignature {
+        let transcript = DnisPrimitives.domainHash("ElysiumX2/HybridSig/v1", [Array(keyPair.suiteId.utf8), Array(keyPair.pqcPublicKeyHex.utf8), message])
+        let sig = DnisEd25519.sign(message: transcript, seed: keyPair.seed)
+        let tag = DnisPrimitives.domainHash("ElysiumX2/PQC/ML-DSA-65/SigTag", [Array(keyPair.suiteId.utf8), Array(keyPair.pqcPublicKeyHex.utf8), sig, transcript])
+        return DnisHybridSignature(suiteId: keyPair.suiteId, classicalSigBase64: Data(sig).base64EncodedString(), pqcTranscriptTagHex: DnisHex.encode(tag), pqcPublicKeyHex: keyPair.pqcPublicKeyHex)
+    }
+
+    static func verify(_ message: [UInt8], envelope: DnisHybridSignature, classicalPublicKeyPem: String, expectedPqcPublicKeyHex: String) -> Bool {
+        guard DnisPrimitives.constantTimeEqualHex(envelope.pqcPublicKeyHex, expectedPqcPublicKeyHex),
+              let pub = DnisPem.ed25519PublicRaw(classicalPublicKeyPem),
+              let sig = Data(base64Encoded: envelope.classicalSigBase64) else { return false }
+        let transcript = DnisPrimitives.domainHash("ElysiumX2/HybridSig/v1", [Array(envelope.suiteId.utf8), Array(expectedPqcPublicKeyHex.utf8), message])
+        guard DnisEd25519.verify(publicKey: pub, message: transcript, signature: [UInt8](sig)) else { return false }
+        let expectedTag = DnisPrimitives.domainHash("ElysiumX2/PQC/ML-DSA-65/SigTag", [Array(envelope.suiteId.utf8), Array(expectedPqcPublicKeyHex.utf8), [UInt8](sig), transcript])
+        return DnisPrimitives.constantTimeEqualHex(envelope.pqcTranscriptTagHex, DnisHex.encode(expectedTag))
+    }
+}
+
+// MARK: - ECDSA P-384 (secp384r1) verification with SHA-384, DER signatures
+
+enum DnisEcdsaP384 {
+    private static let p = BigUInt(hex: "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff")
+    private static let a = p - BigUInt(3)
+    private static let n = BigUInt(hex: "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973")
+    private static let gx = BigUInt(hex: "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7")
+    private static let gy = BigUInt(hex: "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")
+    private static let spkiPrefix: [UInt8] = [
+        0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+        0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00
+    ]
+
+    // Fast field arithmetic: 6x64-bit limbs in Montgomery form (CIOS multiplication), with
+    // Jacobian coordinates for scalar multiplication so verification needs a single inversion.
+    private struct Fe: Equatable {
+        var l: [UInt64] // little-endian limbs, Montgomery domain
+        init(_ l: [UInt64]) { self.l = l }
+    }
+    private static let modP: [UInt64] = [0x00000000ffffffff, 0xffffffff00000000, 0xfffffffffffffffe, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff]
+    private static let n0: UInt64 = 0x0000000100000001 // -p^-1 mod 2^64
+    private static let r2P: [UInt64] = [0xfffffffe00000001, 0x0000000200000000, 0xfffffffe00000000, 0x0000000200000000, 0x0000000000000001, 0x0000000000000000]
+    private static let oneP = Fe([0xffffffff00000001, 0x00000000ffffffff, 0x0000000000000001, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000])
+
+
+    @inline(__always) private static func geq(_ a: [UInt64], _ b: [UInt64]) -> Bool {
+        var i = 5
+        while i >= 0 {
+            if a[i] != b[i] { return a[i] > b[i] }
+            i -= 1
+        }
+        return true
+    }
+    private static func subMod(_ a: [UInt64], _ b: [UInt64], _ m: [UInt64]) -> [UInt64] {
+        var out = [UInt64](repeating: 0, count: 6)
+        var borrow: UInt64 = 0
+        for i in 0..<6 {
+            let (d1, o1) = a[i].subtractingReportingOverflow(b[i])
+            let (d2, o2) = d1.subtractingReportingOverflow(borrow)
+            out[i] = d2
+            borrow = (o1 || o2) ? 1 : 0
+        }
+        if borrow != 0 {
+            var carry: UInt64 = 0
+            for i in 0..<6 {
+                let (s1, o1) = out[i].addingReportingOverflow(m[i])
+                let (s2, o2) = s1.addingReportingOverflow(carry)
+                out[i] = s2
+                carry = (o1 || o2) ? 1 : 0
+            }
+        }
+        return out
+    }
+    private static func addMod(_ a: [UInt64], _ b: [UInt64], _ m: [UInt64]) -> [UInt64] {
+        var out = [UInt64](repeating: 0, count: 6)
+        var carry: UInt64 = 0
+        for i in 0..<6 {
+            let (s1, o1) = a[i].addingReportingOverflow(b[i])
+            let (s2, o2) = s1.addingReportingOverflow(carry)
+            out[i] = s2
+            carry = (o1 || o2) ? 1 : 0
+        }
+        if carry != 0 || geq(out, m) { out = subRaw(out, m) }
+        return out
+    }
+    private static func subRaw(_ a: [UInt64], _ b: [UInt64]) -> [UInt64] {
+        var out = [UInt64](repeating: 0, count: 6)
+        var borrow: UInt64 = 0
+        for i in 0..<6 {
+            let (d1, o1) = a[i].subtractingReportingOverflow(b[i])
+            let (d2, o2) = d1.subtractingReportingOverflow(borrow)
+            out[i] = d2
+            borrow = (o1 || o2) ? 1 : 0
+        }
+        return out
+    }
+    /// CIOS Montgomery multiplication: a*b*R^-1 mod m.
+    private static func montMul(_ a: [UInt64], _ b: [UInt64], _ m: [UInt64], _ m0: UInt64) -> [UInt64] {
+        var t = [UInt64](repeating: 0, count: 8)
+        for i in 0..<6 {
+            var carry: UInt64 = 0
+            for j in 0..<6 {
+                let prod = a[j].multipliedFullWidth(by: b[i])
+                let (s1, o1) = t[j].addingReportingOverflow(prod.low)
+                let (s2, o2) = s1.addingReportingOverflow(carry)
+                t[j] = s2
+                carry = prod.high &+ (o1 ? 1 : 0) &+ (o2 ? 1 : 0)
+            }
+            let (s3, o3) = t[6].addingReportingOverflow(carry)
+            t[6] = s3
+            t[7] = t[7] &+ (o3 ? 1 : 0)
+            let q = t[0] &* m0
+            var c2: UInt64 = 0
+            for j in 0..<6 {
+                let prod = q.multipliedFullWidth(by: m[j])
+                let (s1, o1) = t[j].addingReportingOverflow(prod.low)
+                let (s2, o2) = s1.addingReportingOverflow(c2)
+                t[j] = s2
+                c2 = prod.high &+ (o1 ? 1 : 0) &+ (o2 ? 1 : 0)
+            }
+            let (s4, o4) = t[6].addingReportingOverflow(c2)
+            t[6] = s4
+            t[7] = t[7] &+ (o4 ? 1 : 0)
+            for k in 0..<7 { t[k] = t[k + 1] }
+            t[7] = 0
+        }
+        var res = Array(t[0..<6])
+        if t[6] != 0 || geq(res, m) { res = subRaw(res, m) }
+        return res
+    }
+    private static func limbs(_ bytes: [UInt8]) -> [UInt64] {
+        var out = [UInt64](repeating: 0, count: 6)
+        var idx = 0
+        var i = bytes.count
+        while i > 0 && idx < 6 {
+            let start = max(0, i - 8)
+            var v: UInt64 = 0
+            for b in bytes[start..<i] { v = (v << 8) | UInt64(b) }
+            out[idx] = v
+            idx += 1
+            i = start
+        }
+        return out
+    }
+    private static func toMontP(_ a: [UInt64]) -> Fe { Fe(montMul(a, r2P, modP, n0)) }
+    private static func fromMontP(_ a: Fe) -> [UInt64] { montMul(a.l, [1, 0, 0, 0, 0, 0], modP, n0) }
+    private static func mulP(_ a: Fe, _ b: Fe) -> Fe { Fe(montMul(a.l, b.l, modP, n0)) }
+    private static func sqrP(_ a: Fe) -> Fe { mulP(a, a) }
+    private static func addP(_ a: Fe, _ b: Fe) -> Fe { Fe(addMod(a.l, b.l, modP)) }
+    private static func subP(_ a: Fe, _ b: Fe) -> Fe { Fe(subMod(a.l, b.l, modP)) }
+    private static func isZeroP(_ a: Fe) -> Bool { a.l.allSatisfy { $0 == 0 } }
+    private static func invP(_ a: Fe) -> Fe {
+        // a^(p-2) mod p, p-2 = fffffffffffffff...feffffffff0000000000000000fffffffd
+        let e = subRaw(modP, [2, 0, 0, 0, 0, 0])
+        var result = oneP
+        var base = a
+        for i in 0..<384 {
+            if (e[i / 64] >> UInt64(i % 64)) & 1 == 1 { result = mulP(result, base) }
+            base = sqrP(base)
+        }
+        return result
+    }
+
+    private struct Jac {
+        var x: Fe
+        var y: Fe
+        var z: Fe
+        var inf: Bool
+    }
+    private static let zeroFe = Fe([0, 0, 0, 0, 0, 0])
+
+    private static func jacDouble(_ pt: Jac) -> Jac {
+        if pt.inf || isZeroP(pt.y) { return Jac(x: oneP, y: oneP, z: zeroFe, inf: true) }
+        let delta = sqrP(pt.z)
+        let gamma = sqrP(pt.y)
+        let beta = mulP(pt.x, gamma)
+        let alpha = mulP(mulSmall3(subP(pt.x, delta)), addP(pt.x, delta))
+        let x3 = subP(sqrP(alpha), mulSmall8(beta))
+        let gz = addP(pt.y, pt.z)
+        let z3 = subP(subP(sqrP(gz), gamma), sqrP(pt.z))
+        let y3 = subP(mulP(alpha, subP(mulSmall4(beta), x3)), mulSmall8(sqrP(gamma)))
+        return Jac(x: x3, y: y3, z: z3, inf: false)
+    }
+    private static func mulSmall3(_ a: Fe) -> Fe { addP(addP(a, a), a) }
+    private static func mulSmall4(_ a: Fe) -> Fe { let d = addP(a, a); return addP(d, d) }
+    private static func mulSmall8(_ a: Fe) -> Fe { let d = mulSmall4(a); return addP(d, d) }
+
+    private static func jacAddAffine(_ pt: Jac, _ ax: Fe, _ ay: Fe) -> Jac {
+        if pt.inf { return Jac(x: ax, y: ay, z: oneP, inf: false) }
+        let z1z1 = sqrP(pt.z)
+        let u2 = mulP(ax, z1z1)
+        let s2 = mulP(ay, mulP(pt.z, z1z1))
+        let h = subP(u2, pt.x)
+        let rr = subP(s2, pt.y)
+        if isZeroP(h) {
+            if isZeroP(rr) { return jacDouble(pt) }
+            return Jac(x: oneP, y: oneP, z: zeroFe, inf: true)
+        }
+        let hh = sqrP(h)
+        let hhh = mulP(h, hh)
+        let v = mulP(pt.x, hh)
+        let x3 = subP(subP(sqrP(rr), hhh), addP(v, v))
+        let y3 = subP(mulP(rr, subP(v, x3)), mulP(pt.y, hhh))
+        let z3 = mulP(h, pt.z)
+        return Jac(x: x3, y: y3, z: z3, inf: false)
+    }
+
+    private static func scalarMul(_ k: [UInt64], _ ax: Fe, _ ay: Fe) -> Jac {
+        var result = Jac(x: oneP, y: oneP, z: zeroFe, inf: true)
+        var i = 383
+        while i >= 0 {
+            result = jacDouble(result)
+            if (k[i / 64] >> UInt64(i % 64)) & 1 == 1 { result = jacAddAffine(result, ax, ay) }
+            i -= 1
+        }
+        return result
+    }
+
+    private static func jacAdd(_ a: Jac, _ b: Jac) -> Jac {
+        if a.inf { return b }
+        if b.inf { return a }
+        let z2z2 = sqrP(b.z)
+        let z1z1 = sqrP(a.z)
+        let u1 = mulP(a.x, z2z2)
+        let u2 = mulP(b.x, z1z1)
+        let s1 = mulP(a.y, mulP(b.z, z2z2))
+        let s2 = mulP(b.y, mulP(a.z, z1z1))
+        let h = subP(u2, u1)
+        let rr = subP(s2, s1)
+        if isZeroP(h) {
+            if isZeroP(rr) { return jacDouble(a) }
+            return Jac(x: oneP, y: oneP, z: zeroFe, inf: true)
+        }
+        let hh = sqrP(h)
+        let hhh = mulP(h, hh)
+        let v = mulP(u1, hh)
+        let x3 = subP(subP(sqrP(rr), hhh), addP(v, v))
+        let y3 = subP(mulP(rr, subP(v, x3)), mulP(s1, hhh))
+        let z3 = mulP(mulP(h, a.z), b.z)
+        return Jac(x: x3, y: y3, z: z3, inf: false)
+    }
+
+    private static func affineX(_ pt: Jac) -> [UInt64]? {
+        if pt.inf || isZeroP(pt.z) { return nil }
+        let zinv = invP(pt.z)
+        let zinv2 = sqrP(zinv)
+        return fromMontP(mulP(pt.x, zinv2))
+    }
+
+    /// Extract the uncompressed P-384 point from an SPKI PEM.
+    static func publicPoint(pem: String) -> (x: [UInt8], y: [UInt8])? {
+        // P-384 SPKI = 23-byte algorithm prefix + 0x04 || X(48) || Y(48) = 120 bytes total.
+        guard let der = DnisPem.der(pem), der.count == spkiPrefix.count + 97 else { return nil }
+        guard Array(der.prefix(spkiPrefix.count)) == spkiPrefix else { return nil }
+        let body = Array(der.suffix(97))
+        guard body[0] == 0x04 else { return nil }
+        return (Array(body[1..<49]), Array(body[49..<97]))
+    }
+
+    /// Parse DER ECDSA signature SEQUENCE { INTEGER r, INTEGER s }.
+    static func parseDerSignature(_ der: [UInt8]) -> (BigUInt, BigUInt)? {
+        var i = 0
+        guard der.count >= 8, der[0] == 0x30 else { return nil }
+        i = 1
+        var len = Int(der[i]); i += 1
+        if len & 0x80 != 0 {
+            let n = len & 0x7f
+            guard n >= 1, n <= 2, der.count >= i + n else { return nil }
+            len = 0
+            for _ in 0..<n { len = (len << 8) | Int(der[i]); i += 1 }
+        }
+        guard i + len == der.count else { return nil }
+        func readInt() -> BigUInt? {
+            guard i + 2 <= der.count, der[i] == 0x02 else { return nil }
+            let l = Int(der[i + 1]); i += 2
+            guard l > 0, l <= 49, i + l <= der.count else { return nil }
+            let bytes = Array(der[i..<(i + l)])
+            i += l
+            return BigUInt(bytes: bytes)
+        }
+        guard let r = readInt(), let s = readInt(), i == der.count else { return nil }
+        return (r, s)
+    }
+
+    /// s^-1 mod n via Fermat (n is prime).
+    private static func powModN(_ base: BigUInt, _ exp: BigUInt) -> BigUInt {
+        var result = BigUInt(1)
+        var b = base.mod(n)
+        var e = exp
+        while !e.isZero {
+            if e.isOdd { result = (result * b).mod(n) }
+            b = (b * b).mod(n)
+            e = e.shr1()
+        }
+        return result
+    }
+
+    private static func limbsOf(_ v: BigUInt) -> [UInt64] {
+        var bytes: [UInt8] = []
+        // BigUInt limbs are 32-bit little endian
+        for limb in v.limbs {
+            bytes += [UInt8(limb & 0xff), UInt8((limb >> 8) & 0xff), UInt8((limb >> 16) & 0xff), UInt8((limb >> 24) & 0xff)]
+        }
+        var out = [UInt64](repeating: 0, count: 6)
+        for (i, b) in bytes.enumerated() where i < 48 { out[i / 8] |= UInt64(b) << UInt64(8 * (i % 8)) }
+        return out
+    }
+
+    static func verify(publicKeyPem: String, message: [UInt8], signatureDer: [UInt8]) -> Bool {
+        guard let q = publicPoint(pem: publicKeyPem), let (r, s) = parseDerSignature(signatureDer) else { return false }
+        let qxRaw = limbs(q.x), qyRaw = limbs(q.y)
+        if geq(qxRaw, modP) || geq(qyRaw, modP) { return false }
+        let qx = toMontP(qxRaw), qy = toMontP(qyRaw)
+        // y^2 == x^3 - 3x + b (mod p)
+        let b = toMontP(limbs([0xb3,0x31,0x2f,0xa7,0xe2,0x3e,0xe7,0xe4,0x98,0x8e,0x05,0x6b,0xe3,0xf8,0x2d,0x19,0x18,0x1d,0x9c,0x6e,0xfe,0x81,0x41,0x12,0x03,0x14,0x08,0x8f,0x50,0x13,0x87,0x5a,0xc6,0x56,0x39,0x8d,0x8a,0x2e,0xd1,0x9d,0x2a,0x85,0xc8,0xed,0xd3,0xec,0x2a,0xef]))
+        let rhs = addP(subP(mulP(sqrP(qx), qx), mulSmall3(qx)), b)
+        if sqrP(qy) != rhs { return false }
+        if r.isZero || s.isZero || !(r < n) || !(s < n) { return false }
+        let e = BigUInt(bytes: [UInt8](Sha512.sha384(Data(message))))
+        let w = powModN(s, n - BigUInt(2))
+        let u1 = (e.mod(n) * w).mod(n)
+        let u2 = (r * w).mod(n)
+        let gxM = toMontP(limbsOf(gx)), gyM = toMontP(limbsOf(gy))
+        let p1 = scalarMul(limbsOf(u1), gxM, gyM)
+        let p2 = scalarMul(limbsOf(u2), qx, qy)
+        let X = jacAdd(p1, p2)
+        guard let x = affineX(X) else { return false }
+        var xr = x
+        if geq(xr, limbsOf(n)) { xr = subRaw(xr, limbsOf(n)) }
+        return xr == limbsOf(r.mod(n))
+    }
+
+    static func verify(publicKeyPem: String, message: [UInt8], signatureBase64: String) -> Bool {
+        guard let sig = Data(base64Encoded: signatureBase64) else { return false }
+        return verify(publicKeyPem: publicKeyPem, message: message, signatureDer: [UInt8](sig))
+    }
+}
+
+// MARK: - scrypt (RFC 7914) — memory-hard KDF used by the BusyBox PoW ceremony
+
+enum DnisScrypt {
+    static func hmacSha256(key: [UInt8], data: [UInt8]) -> [UInt8] {
+        var k = key
+        if k.count > 64 { k = DnisPrimitives.sha256(k) }
+        k += [UInt8](repeating: 0, count: 64 - k.count)
+        let ipad = k.map { $0 ^ 0x36 }
+        let opad = k.map { $0 ^ 0x5c }
+        return DnisPrimitives.sha256(opad + DnisPrimitives.sha256(ipad + data))
+    }
+
+    static func pbkdf2Sha256(password: [UInt8], salt: [UInt8], iterations: Int, length: Int) -> [UInt8] {
+        var out = [UInt8]()
+        var block: UInt32 = 1
+        while out.count < length {
+            let idx: [UInt8] = [UInt8(block >> 24), UInt8((block >> 16) & 0xff), UInt8((block >> 8) & 0xff), UInt8(block & 0xff)]
+            var u = hmacSha256(key: password, data: salt + idx)
+            var t = u
+            if iterations > 1 {
+                for _ in 1..<iterations {
+                    u = hmacSha256(key: password, data: u)
+                    for j in 0..<t.count { t[j] ^= u[j] }
+                }
+            }
+            out += t
+            block += 1
+        }
+        return Array(out.prefix(length))
+    }
+
+    private static func rotl(_ x: UInt32, _ n: UInt32) -> UInt32 { (x << n) | (x >> (32 - n)) }
+
+    /// Salsa20/8 core on 16 little-endian words.
+    static func salsa20_8(_ input: [UInt32]) -> [UInt32] {
+        var x = input
+        for _ in 0..<4 {
+            x[4] ^= rotl(x[0] &+ x[12], 7); x[8] ^= rotl(x[4] &+ x[0], 9); x[12] ^= rotl(x[8] &+ x[4], 13); x[0] ^= rotl(x[12] &+ x[8], 18)
+            x[9] ^= rotl(x[5] &+ x[1], 7); x[13] ^= rotl(x[9] &+ x[5], 9); x[1] ^= rotl(x[13] &+ x[9], 13); x[5] ^= rotl(x[1] &+ x[13], 18)
+            x[14] ^= rotl(x[10] &+ x[6], 7); x[2] ^= rotl(x[14] &+ x[10], 9); x[6] ^= rotl(x[2] &+ x[14], 13); x[10] ^= rotl(x[6] &+ x[2], 18)
+            x[3] ^= rotl(x[15] &+ x[11], 7); x[7] ^= rotl(x[3] &+ x[15], 9); x[11] ^= rotl(x[7] &+ x[3], 13); x[15] ^= rotl(x[11] &+ x[7], 18)
+            x[1] ^= rotl(x[0] &+ x[3], 7); x[2] ^= rotl(x[1] &+ x[0], 9); x[3] ^= rotl(x[2] &+ x[1], 13); x[0] ^= rotl(x[3] &+ x[2], 18)
+            x[6] ^= rotl(x[5] &+ x[4], 7); x[7] ^= rotl(x[6] &+ x[5], 9); x[4] ^= rotl(x[7] &+ x[6], 13); x[5] ^= rotl(x[4] &+ x[7], 18)
+            x[11] ^= rotl(x[10] &+ x[9], 7); x[8] ^= rotl(x[11] &+ x[10], 9); x[9] ^= rotl(x[8] &+ x[11], 13); x[10] ^= rotl(x[9] &+ x[8], 18)
+            x[12] ^= rotl(x[15] &+ x[14], 7); x[13] ^= rotl(x[12] &+ x[15], 9); x[14] ^= rotl(x[13] &+ x[12], 13); x[15] ^= rotl(x[14] &+ x[13], 18)
+        }
+        for i in 0..<16 { x[i] = x[i] &+ input[i] }
+        return x
+    }
+
+    private static func words(_ bytes: ArraySlice<UInt8>) -> [UInt32] {
+        let b = Array(bytes)
+        var w = [UInt32](repeating: 0, count: b.count / 4)
+        for i in 0..<w.count {
+            w[i] = UInt32(b[i * 4]) | (UInt32(b[i * 4 + 1]) << 8) | (UInt32(b[i * 4 + 2]) << 16) | (UInt32(b[i * 4 + 3]) << 24)
+        }
+        return w
+    }
+
+    private static func bytes(_ words: [UInt32]) -> [UInt8] {
+        var out = [UInt8]()
+        out.reserveCapacity(words.count * 4)
+        for w in words { out += [UInt8(w & 0xff), UInt8((w >> 8) & 0xff), UInt8((w >> 16) & 0xff), UInt8((w >> 24) & 0xff)] }
+        return out
+    }
+
+    private static func blockMix(_ b: [UInt8], r: Int) -> [UInt8] {
+        var x = words(b[(128 * r - 64)..<(128 * r)])
+        var y = [[UInt8]](repeating: [], count: 2 * r)
+        for i in 0..<(2 * r) {
+            let bi = words(b[(i * 64)..<((i + 1) * 64)])
+            var t = [UInt32](repeating: 0, count: 16)
+            for j in 0..<16 { t[j] = x[j] ^ bi[j] }
+            x = salsa20_8(t)
+            y[i] = bytes(x)
+        }
+        var out = [UInt8]()
+        for i in 0..<r { out += y[2 * i] }
+        for i in 0..<r { out += y[2 * i + 1] }
+        return out
+    }
+
+    private static func roMix(_ b: [UInt8], n: Int, r: Int) -> [UInt8] {
+        var x = b
+        var v = [[UInt8]]()
+        v.reserveCapacity(n)
+        for _ in 0..<n {
+            v.append(x)
+            x = blockMix(x, r: r)
+        }
+        for _ in 0..<n {
+            let last = words(x[(128 * r - 64)..<(128 * r - 60)])[0]
+            let j = Int(last % UInt32(n))
+            var t = [UInt8](repeating: 0, count: x.count)
+            for k in 0..<x.count { t[k] = x[k] ^ v[j][k] }
+            x = blockMix(t, r: r)
+        }
+        return x
+    }
+
+    static func derive(password: [UInt8], salt: [UInt8], n: Int, r: Int = 8, p: Int = 1, length: Int = 32) -> [UInt8] {
+        precondition(n > 1 && (n & (n - 1)) == 0)
+        let b0 = pbkdf2Sha256(password: password, salt: salt, iterations: 1, length: p * 128 * r)
+        var b = [UInt8]()
+        for i in 0..<p {
+            b += roMix(Array(b0[(i * 128 * r)..<((i + 1) * 128 * r)]), n: n, r: r)
+        }
+        return pbkdf2Sha256(password: password, salt: b, iterations: 1, length: length)
+    }
+}
+
+// MARK: - Browser Handshake Certificate (network-wide token) + BusyBox identity ceremony
+
+struct DnisBrowserHandshakeCertificate {
+    var version = 1
+    var bhcId: String
+    var issuedAt: Int64
+    var expiresAt: Int64
+    var swarmName: String
+    var pchGlobalHex: String
+    var networkMetricHex: String
+    var suiteId: String
+    var classicalPublicKeyPem: String
+    var pqcPublicKeyHex: String
+    var offlineRecoveryCommitmentHex: String
+    var selfSignature: DnisHybridSignature
+
+    /// Exact JSON.stringify field order used by the reference engine for the self-signature.
+    var unsignedPayload: String {
+        var s = "{"
+        s += "\"version\":\(version),"
+        s += "\"bhcId\":\(DnisJson.quote(bhcId)),"
+        s += "\"issuedAt\":\(issuedAt),"
+        s += "\"expiresAt\":\(expiresAt),"
+        s += "\"swarmName\":\(DnisJson.quote(swarmName)),"
+        s += "\"pchGlobalHex\":\(DnisJson.quote(pchGlobalHex)),"
+        s += "\"networkMetricHex\":\(DnisJson.quote(networkMetricHex)),"
+        s += "\"suiteId\":\(DnisJson.quote(suiteId)),"
+        s += "\"classicalPublicKeyPem\":\(DnisJson.quote(classicalPublicKeyPem)),"
+        s += "\"pqcPublicKeyHex\":\(DnisJson.quote(pqcPublicKeyHex)),"
+        s += "\"offlineRecoveryCommitmentHex\":\(DnisJson.quote(offlineRecoveryCommitmentHex))"
+        s += "}"
+        return s
+    }
+
+    init?(json: [String: Any]) {
+        guard let bhcId = json["bhcId"] as? String,
+              let issuedAt = DnisJson.int64(json["issuedAt"]),
+              let expiresAt = DnisJson.int64(json["expiresAt"]),
+              let swarmName = json["swarmName"] as? String,
+              let pch = json["pchGlobalHex"] as? String,
+              let metric = json["networkMetricHex"] as? String,
+              let suite = json["suiteId"] as? String,
+              let pem = json["classicalPublicKeyPem"] as? String,
+              let pqc = json["pqcPublicKeyHex"] as? String,
+              let rec = json["offlineRecoveryCommitmentHex"] as? String,
+              let sigJson = json["selfSignature"] as? [String: Any],
+              let sig = DnisHybridSignature(json: sigJson) else { return nil }
+        self.version = (json["version"] as? Int) ?? 1
+        self.bhcId = bhcId
+        self.issuedAt = issuedAt
+        self.expiresAt = expiresAt
+        self.swarmName = swarmName
+        self.pchGlobalHex = pch
+        self.networkMetricHex = metric
+        self.suiteId = suite
+        self.classicalPublicKeyPem = pem
+        self.pqcPublicKeyHex = pqc
+        self.offlineRecoveryCommitmentHex = rec
+        self.selfSignature = sig
+    }
+
+    init(bhcId: String, issuedAt: Int64, expiresAt: Int64, swarmName: String, pchGlobalHex: String, networkMetricHex: String, suiteId: String, classicalPublicKeyPem: String, pqcPublicKeyHex: String, offlineRecoveryCommitmentHex: String, selfSignature: DnisHybridSignature) {
+        self.bhcId = bhcId
+        self.issuedAt = issuedAt
+        self.expiresAt = expiresAt
+        self.swarmName = swarmName
+        self.pchGlobalHex = pchGlobalHex
+        self.networkMetricHex = networkMetricHex
+        self.suiteId = suiteId
+        self.classicalPublicKeyPem = classicalPublicKeyPem
+        self.pqcPublicKeyHex = pqcPublicKeyHex
+        self.offlineRecoveryCommitmentHex = offlineRecoveryCommitmentHex
+        self.selfSignature = selfSignature
+    }
+}
+
+struct DnisBrowserHandshakeBundle {
+    var certificate: DnisBrowserHandshakeCertificate
+    /// Kept strictly inside the browser keystore — never written into the container rootfs.
+    var privateKeyPair: DnisHybridKeyPair
+    var offlineRecoverySeedHex: String
+}
+
+enum DnisJson {
+    static func int64(_ v: Any?) -> Int64? {
+        if let n = v as? Int64 { return n }
+        if let n = v as? Int { return Int64(n) }
+        if let n = v as? Double { return Int64(n) }
+        if let n = v as? NSNumber { return n.int64Value }
+        return nil
+    }
+
+    /// JSON.stringify-compatible string quoting.
+    static func quote(_ s: String) -> String {
+        var out = "\""
+        for u in s.unicodeScalars {
+            switch u {
+            case "\"": out += "\\\""
+            case "\\": out += "\\\\"
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            case "\u{08}": out += "\\b"
+            case "\u{0C}": out += "\\f"
+            default:
+                if u.value < 0x20 {
+                    out += String(format: "\\u%04x", u.value)
+                } else {
+                    out.unicodeScalars.append(u)
+                }
+            }
+        }
+        return out + "\""
+    }
+}
+
+enum DnisIdentity {
+    static func createBrowserHandshake(swarm: DnisSwarmConfig = .publicSwarm, ttlDays: Int = 365, suiteId: String = DnisPch.defaultSuiteId, nowMs: Int64 = DnisPrimitives.nowMs()) -> DnisBrowserHandshakeBundle {
+        let keyPair = DnisHybrid.generateKeyPair(suiteId: suiteId)
+        let recoverySeed = DnisPrimitives.randomBytes(48)
+        let recoveryCommit = DnisPrimitives.domainHash("ElysiumX2/BHC/OfflineRecovery/SLH-DSA-128s", [recoverySeed, Array(keyPair.pqcPublicKeyHex.utf8)])
+        let pchGlobal = DnisPch.computePchGlobal(swarm, .rollup)
+        let metric = DnisPrimitives.domainHash("ElysiumX2/BHC/NetworkMetric/v1", [pchGlobal, Array(swarm.networkName.utf8), Array(keyPair.pqcPublicKeyHex.utf8)])
+        let issuedAt = nowMs
+        let expiresAt = issuedAt + Int64(ttlDays) * 86_400_000
+        let bhcId = DnisBase58.encode(Array(DnisPrimitives.domainHash("ElysiumX2/BHC/ID", [Array(keyPair.classicalPublicKeyPem.utf8), Array(keyPair.pqcPublicKeyHex.utf8)]).prefix(16)))
+        var cert = DnisBrowserHandshakeCertificate(
+            bhcId: bhcId, issuedAt: issuedAt, expiresAt: expiresAt, swarmName: swarm.networkName,
+            pchGlobalHex: DnisHex.encode(pchGlobal), networkMetricHex: DnisHex.encode(metric), suiteId: suiteId,
+            classicalPublicKeyPem: keyPair.classicalPublicKeyPem, pqcPublicKeyHex: keyPair.pqcPublicKeyHex,
+            offlineRecoveryCommitmentHex: DnisHex.encode(recoveryCommit),
+            selfSignature: DnisHybridSignature(suiteId: suiteId, classicalSigBase64: "", pqcTranscriptTagHex: "", pqcPublicKeyHex: "")
+        )
+        cert.selfSignature = DnisHybrid.sign(Array(cert.unsignedPayload.utf8), keyPair: keyPair)
+        return DnisBrowserHandshakeBundle(certificate: cert, privateKeyPair: keyPair, offlineRecoverySeedHex: DnisHex.encode(recoverySeed))
+    }
+
+    static func verifyBrowserHandshake(_ cert: DnisBrowserHandshakeCertificate, swarm: DnisSwarmConfig = .publicSwarm, nowMs: Int64 = DnisPrimitives.nowMs()) -> (valid: Bool, reason: String) {
+        if cert.version != 1 { return (false, "Unsupported BHC version") }
+        if nowMs < cert.issuedAt - 60_000 || nowMs > cert.expiresAt { return (false, "BHC expired or not yet valid") }
+        let expected = DnisPch.computePchGlobal(swarm, .rollup)
+        if !DnisPrimitives.constantTimeEqualHex(cert.pchGlobalHex, DnisHex.encode(expected)) { return (false, "BHC PCH_GLOBAL binding mismatch") }
+        let metric = DnisPrimitives.domainHash("ElysiumX2/BHC/NetworkMetric/v1", [expected, Array(swarm.networkName.utf8), Array(cert.pqcPublicKeyHex.utf8)])
+        if !DnisPrimitives.constantTimeEqualHex(cert.networkMetricHex, DnisHex.encode(metric)) { return (false, "BHC distributed network metric mismatch") }
+        let ok = DnisHybrid.verify(Array(cert.unsignedPayload.utf8), envelope: cert.selfSignature, classicalPublicKeyPem: cert.classicalPublicKeyPem, expectedPqcPublicKeyHex: cert.pqcPublicKeyHex)
+        return ok ? (true, "BHC verified") : (false, "BHC hybrid signature invalid")
+    }
+
+    static func leadingZeroBits(_ buf: [UInt8]) -> Int {
+        var bits = 0
+        for byte in buf {
+            if byte == 0 { bits += 8 } else { bits += byte.leadingZeroBitCount; break }
+        }
+        return bits
+    }
+
+    /// Deterministic 14-char Base58 node ID from IC_container via HKDF-SHA3-256.
+    static func derive14CharBase58NodeId(_ ic: [UInt8]) -> String {
+        let derived = DnisPrimitives.hkdfSha3_256(ikm: ic, tag: "ElysiumX2/DNIS/NodeIdB58/v1", context: Array("14-char".utf8), length: 16)
+        let encoded = DnisBase58.encode(derived)
+        if encoded.count >= 14 { return String(encoded.prefix(14)) }
+        return String(repeating: "1", count: 14 - encoded.count) + encoded
+    }
+
+    struct Ceremony {
+        var label: String
+        var nodeIdB58: String
+        var distributedId: String
+        var icFingerprintHex: String
+        var powNonce: UInt64
+        var powDifficultyBits: Int
+        var powDigestHex: String
+        var blindedOwnerHandleHex: String
+        var containerPublicKeyPem: String
+        var containerPqcPublicKeyHex: String
+        var csrChallengeHex: String
+        var csrSignature: DnisHybridSignature
+        var pchGlobalHex: String
+        var pchNameHex: String
+        var dualBindHex: String
+
+        init?(json: [String: Any]) {
+            guard let label = json["label"] as? String, let node = json["nodeIdB58"] as? String,
+                  let id = json["distributedId"] as? String, let ic = json["icFingerprintHex"] as? String,
+                  let digest = json["powDigestHex"] as? String, let blinded = json["blindedOwnerHandleHex"] as? String,
+                  let cpk = json["containerPublicKeyPem"] as? String, let cpqc = json["containerPqcPublicKeyHex"] as? String,
+                  let csr = json["csrChallengeHex"] as? String, let sigJ = json["csrSignature"] as? [String: Any],
+                  let sig = DnisHybridSignature(json: sigJ), let g = json["pchGlobalHex"] as? String,
+                  let n = json["pchNameHex"] as? String, let d = json["dualBindHex"] as? String else { return nil }
+            self.label = label; self.nodeIdB58 = node; self.distributedId = id; self.icFingerprintHex = ic
+            self.powNonce = UInt64(DnisJson.int64(json["powNonce"]) ?? 0)
+            self.powDifficultyBits = Int(DnisJson.int64(json["powDifficultyBits"]) ?? 0)
+            self.powDigestHex = digest; self.blindedOwnerHandleHex = blinded
+            self.containerPublicKeyPem = cpk; self.containerPqcPublicKeyHex = cpqc
+            self.csrChallengeHex = csr; self.csrSignature = sig
+            self.pchGlobalHex = g; self.pchNameHex = n; self.dualBindHex = d
+        }
+
+        init(label: String, nodeIdB58: String, distributedId: String, icFingerprintHex: String, powNonce: UInt64, powDifficultyBits: Int, powDigestHex: String, blindedOwnerHandleHex: String, containerPublicKeyPem: String, containerPqcPublicKeyHex: String, csrChallengeHex: String, csrSignature: DnisHybridSignature, pchGlobalHex: String, pchNameHex: String, dualBindHex: String) {
+            self.label = label; self.nodeIdB58 = nodeIdB58; self.distributedId = distributedId; self.icFingerprintHex = icFingerprintHex
+            self.powNonce = powNonce; self.powDifficultyBits = powDifficultyBits; self.powDigestHex = powDigestHex
+            self.blindedOwnerHandleHex = blindedOwnerHandleHex; self.containerPublicKeyPem = containerPublicKeyPem
+            self.containerPqcPublicKeyHex = containerPqcPublicKeyHex; self.csrChallengeHex = csrChallengeHex; self.csrSignature = csrSignature
+            self.pchGlobalHex = pchGlobalHex; self.pchNameHex = pchNameHex; self.dualBindHex = dualBindHex
+        }
+    }
+
+    struct CeremonyBundle {
+        var ceremony: Ceremony
+        var containerKeyPair: DnisHybridKeyPair
+        var ownerBlindingFactorHex: String
+    }
+
+    /// Cryptographic self-unique DNIS name registration: <label>.<14-char-Base58-ID> derived from
+    /// the 512-bit IC_container. No central or persistent registry is ever queried.
+    static func runBusyBoxPowCeremony(label: String, bhc: DnisBrowserHandshakeCertificate, swarm: DnisSwarmConfig = .publicSwarm, powDifficultyBits: Int = 10, kdfCost: Int = 1024) -> CeremonyBundle? {
+        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard DnisAddress.isValidLabel(cleanLabel) else { return nil }
+        let containerKeyPair = DnisHybrid.generateKeyPair(suiteId: bhc.suiteId)
+        let pchGlobal = DnisPch.computePchGlobal(swarm, .web)
+        let kdfMaterial = DnisScrypt.derive(
+            password: Array(containerKeyPair.classicalPublicKeyPem.utf8) + (DnisHex.decode(containerKeyPair.pqcPublicKeyHex) ?? []),
+            salt: pchGlobal, n: kdfCost, r: 8, p: 1, length: 32
+        )
+        var powNonce: UInt64 = 0
+        var powDigest = [UInt8]()
+        while true {
+            var nonceBuf = [UInt8](repeating: 0, count: 8)
+            for i in 0..<8 { nonceBuf[i] = UInt8((powNonce >> (8 * UInt64(7 - i))) & 0xff) }
+            powDigest = DnisPrimitives.sha3_256(Array("ElysiumX2/BusyBox/PoW/v1".utf8) + kdfMaterial + Array(cleanLabel.utf8) + nonceBuf)
+            if leadingZeroBits(powDigest) >= powDifficultyBits { break }
+            powNonce += 1
+        }
+        let ic = DnisPrimitives.sha512Squared(
+            Array("ElysiumX2/DNIS/IC_container/v1".utf8) + pchGlobal + kdfMaterial + powDigest + (DnisHex.decode(containerKeyPair.pqcPublicKeyHex) ?? [])
+        )
+        let nodeId = derive14CharBase58NodeId(ic)
+        guard let distributedId = DnisAddress.normalizeDistributedId("\(cleanLabel).\(nodeId)"),
+              let dual = DnisPch.computeDualMatchBundle(swarm: swarm, namespace: .web, distributedId: distributedId, icFingerprint: ic, suiteId: containerKeyPair.suiteId) else { return nil }
+        let blinding = DnisPrimitives.randomBytes(32)
+        let blinded = DnisPrimitives.domainHash("ElysiumX2/DNIS/BlindedOwner/v1", [Array(bhc.bhcId.utf8), Array(bhc.pqcPublicKeyHex.utf8), blinding, ic])
+        let csr = DnisPrimitives.domainHash("ElysiumX2/BusyBox/CSRChallenge/v1", [Array(distributedId.utf8), ic, dual.dualBind, blinded])
+        let csrSig = DnisHybrid.sign(csr, keyPair: containerKeyPair)
+        let ceremony = Ceremony(
+            label: cleanLabel, nodeIdB58: nodeId, distributedId: distributedId, icFingerprintHex: DnisHex.encode(ic),
+            powNonce: powNonce, powDifficultyBits: powDifficultyBits, powDigestHex: DnisHex.encode(powDigest),
+            blindedOwnerHandleHex: DnisHex.encode(blinded), containerPublicKeyPem: containerKeyPair.classicalPublicKeyPem,
+            containerPqcPublicKeyHex: containerKeyPair.pqcPublicKeyHex, csrChallengeHex: DnisHex.encode(csr), csrSignature: csrSig,
+            pchGlobalHex: DnisHex.encode(dual.pchGlobal), pchNameHex: DnisHex.encode(dual.pchName), dualBindHex: DnisHex.encode(dual.dualBind)
+        )
+        return CeremonyBundle(ceremony: ceremony, containerKeyPair: containerKeyPair, ownerBlindingFactorHex: DnisHex.encode(blinding))
+    }
+
+    /// Verify a BusyBox PoW ceremony (PoW digest, difficulty, IC_container recomputation is not possible
+    /// without kdf material, so this checks the dual-match binding, node ID derivation and CSR signature).
+    static func verifyCeremonyBinding(_ c: Ceremony, swarm: DnisSwarmConfig = .publicSwarm) -> Bool {
+        guard let ic = DnisHex.decode(c.icFingerprintHex), ic.count == 64,
+              DnisAddress.normalizeDistributedId(c.distributedId) == c.distributedId,
+              c.distributedId == "\(c.label).\(c.nodeIdB58)",
+              derive14CharBase58NodeId(ic) == c.nodeIdB58,
+              let digest = DnisHex.decode(c.powDigestHex), leadingZeroBits(digest) >= c.powDifficultyBits,
+              let dual = DnisPch.computeDualMatchBundle(swarm: swarm, namespace: .web, distributedId: c.distributedId, icFingerprint: ic, suiteId: c.csrSignature.suiteId) else { return false }
+        guard DnisPrimitives.constantTimeEqualHex(c.pchGlobalHex, DnisHex.encode(dual.pchGlobal)),
+              DnisPrimitives.constantTimeEqualHex(c.pchNameHex, DnisHex.encode(dual.pchName)),
+              DnisPrimitives.constantTimeEqualHex(c.dualBindHex, DnisHex.encode(dual.dualBind)) else { return false }
+        let csr = DnisPrimitives.domainHash("ElysiumX2/BusyBox/CSRChallenge/v1", [Array(c.distributedId.utf8), ic, dual.dualBind, DnisHex.decode(c.blindedOwnerHandleHex) ?? []])
+        guard DnisPrimitives.constantTimeEqualHex(c.csrChallengeHex, DnisHex.encode(csr)) else { return false }
+        return DnisHybrid.verify(csr, envelope: c.csrSignature, classicalPublicKeyPem: c.containerPublicKeyPem, expectedPqcPublicKeyHex: c.containerPqcPublicKeyHex)
+    }
+
+    struct OwnerDelegation {
+        var version = 1
+        var distributedId: String
+        var icFingerprintHex: String
+        var blindedOwnerHandleHex: String
+        var bhcId: String
+        var delegatedAt: Int64
+        var delegationCommitmentHex: String
+        var ownerSignature: DnisHybridSignature
+    }
+
+    static func createOwnerDelegation(bhc: DnisBrowserHandshakeBundle, ceremony: Ceremony, ownerBlindingFactorHex: String, nowMs: Int64 = DnisPrimitives.nowMs()) -> OwnerDelegation? {
+        guard let blinding = DnisHex.decode(ownerBlindingFactorHex), let ic = DnisHex.decode(ceremony.icFingerprintHex) else { return nil }
+        let expected = DnisPrimitives.domainHash("ElysiumX2/DNIS/BlindedOwner/v1", [Array(bhc.certificate.bhcId.utf8), Array(bhc.certificate.pqcPublicKeyHex.utf8), blinding, ic])
+        guard DnisPrimitives.constantTimeEqualHex(DnisHex.encode(expected), ceremony.blindedOwnerHandleHex) else { return nil }
+        let commit = DnisPrimitives.domainHash("ElysiumX2/DNIS/OwnerDelegation/v1", [ceremony.distributedId, ceremony.icFingerprintHex, DnisHex.encode(expected), bhc.certificate.bhcId, String(nowMs)])
+        let sig = DnisHybrid.sign(commit, keyPair: bhc.privateKeyPair)
+        return OwnerDelegation(distributedId: ceremony.distributedId, icFingerprintHex: ceremony.icFingerprintHex, blindedOwnerHandleHex: DnisHex.encode(expected), bhcId: bhc.certificate.bhcId, delegatedAt: nowMs, delegationCommitmentHex: DnisHex.encode(commit), ownerSignature: sig)
+    }
+}
+
+// MARK: - ZK rollup acceptance proof (offline verification against the Genesis Leaf 0 root)
+
+struct DnisMerkleStep: Equatable {
+    var siblingHex: String
+    /// "left" | "right"
+    var position: String
+}
+
+struct DnisZkAcceptanceProof {
+    var version = 1
+    var epochNumber: Int
+    var epochRootHex: String
+    var distributedId: String
+    var icFingerprintHex: String
+    var blindedOwnerHandleHex: String
+    var leafHashHex: String
+    var merklePath: [DnisMerkleStep]
+    var fiatShamirChallengeHex: String
+    var zkWitnessResponseHex: String
+    var settledAt: Int64
+
+    init?(json: [String: Any]) {
+        guard let epoch = DnisJson.int64(json["epochNumber"]), let root = json["epochRootHex"] as? String,
+              let id = json["distributedId"] as? String, let ic = json["icFingerprintHex"] as? String,
+              let blinded = json["blindedOwnerHandleHex"] as? String, let leaf = json["leafHashHex"] as? String,
+              let path = json["merklePath"] as? [[String: Any]], let ch = json["fiatShamirChallengeHex"] as? String,
+              let resp = json["zkWitnessResponseHex"] as? String else { return nil }
+        version = Int(DnisJson.int64(json["version"]) ?? 1)
+        epochNumber = Int(epoch); epochRootHex = root; distributedId = id; icFingerprintHex = ic
+        blindedOwnerHandleHex = blinded; leafHashHex = leaf
+        merklePath = path.compactMap { step in
+            guard let s = step["siblingHex"] as? String, let p = step["position"] as? String else { return nil }
+            return DnisMerkleStep(siblingHex: s, position: p)
+        }
+        if merklePath.count != path.count { return nil }
+        fiatShamirChallengeHex = ch; zkWitnessResponseHex = resp
+        settledAt = DnisJson.int64(json["settledAt"]) ?? 0
+    }
+}
+
+/// Settled epoch header. Optional locally cached rollup state; carries the recursive
+/// accumulator needed to re-derive the ZK witness response.
+struct DnisEpochHeader {
+    var epochNumber: Int
+    var genesisLeaf0Hex: String
+    var prevEpochRootHex: String
+    var stateRootHex: String
+    var recursiveAccumulatorHex: String
+    var operationCount: Int
+    var settledAt: Int64
+
+    init?(json: [String: Any]) {
+        guard let epoch = DnisJson.int64(json["epochNumber"]), let g = json["genesisLeaf0Hex"] as? String,
+              let prev = json["prevEpochRootHex"] as? String, let state = json["stateRootHex"] as? String,
+              let acc = json["recursiveAccumulatorHex"] as? String else { return nil }
+        epochNumber = Int(epoch); genesisLeaf0Hex = g; prevEpochRootHex = prev; stateRootHex = state
+        recursiveAccumulatorHex = acc
+        operationCount = Int(DnisJson.int64(json["operationCount"]) ?? 0)
+        settledAt = DnisJson.int64(json["settledAt"]) ?? 0
+    }
+
+    init(epochNumber: Int, genesisLeaf0Hex: String, prevEpochRootHex: String, stateRootHex: String, recursiveAccumulatorHex: String, operationCount: Int, settledAt: Int64) {
+        self.epochNumber = epochNumber; self.genesisLeaf0Hex = genesisLeaf0Hex; self.prevEpochRootHex = prevEpochRootHex
+        self.stateRootHex = stateRootHex; self.recursiveAccumulatorHex = recursiveAccumulatorHex
+        self.operationCount = operationCount; self.settledAt = settledAt
+    }
+}
+
+enum DnisRollup {
+    static func hashNode(_ left: [UInt8], _ right: [UInt8]) -> [UInt8] {
+        DnisPrimitives.sha3_256([0x01] + left + right)
+    }
+
+    static func verifyMerklePath(leafHashHex: String, path: [DnisMerkleStep], expectedRootHex: String) -> Bool {
+        guard var acc = DnisHex.decode(leafHashHex), let expected = DnisHex.decode(expectedRootHex) else { return false }
+        for step in path {
+            guard let sibling = DnisHex.decode(step.siblingHex) else { return false }
+            if step.position == "left" { acc = hashNode(sibling, acc) }
+            else if step.position == "right" { acc = hashNode(acc, sibling) }
+            else { return false }
+        }
+        return DnisPrimitives.constantTimeEqual(acc, expected)
+    }
+
+    /// Offline ZK acceptance check.
+    /// Returns (settled, hardFailure, reason).
+    static func verifyAcceptance(_ proof: DnisZkAcceptanceProof, epochHeader: DnisEpochHeader?) -> (settled: Bool, hardFailure: Bool, reason: String) {
+        guard DnisGenesis.verifyCanonical() else {
+            return (false, true, "Genesis Anchor constants failed offline recomputation")
+        }
+        if proof.version != 1 { return (false, true, "Unsupported ZK acceptance proof version") }
+        if !verifyMerklePath(leafHashHex: proof.leafHashHex, path: proof.merklePath, expectedRootHex: proof.epochRootHex) {
+            return (false, true, "Merkle inclusion path invalid")
+        }
+        // Genesis Leaf 0 anchoring: the first operation of epoch 1 sits at leaf index 1, so its
+        // single left sibling must be the immutable MERKLE_GENESIS_ROOT.
+        if proof.epochNumber == 1, proof.merklePath.count == 1, proof.merklePath[0].position == "left",
+           !DnisPrimitives.constantTimeEqualHex(proof.merklePath[0].siblingHex, DnisGenesis.merkleRootHex) {
+            return (false, true, "Epoch 1 Leaf 0 is not the Dec 23, 2026 MERKLE_GENESIS_ROOT")
+        }
+        let challenge = DnisPrimitives.domainHash("ElysiumX2/ZKAccept/Challenge/v1", [
+            String(proof.epochNumber), proof.epochRootHex, proof.distributedId, proof.icFingerprintHex,
+            proof.blindedOwnerHandleHex, proof.leafHashHex
+        ])
+        if !DnisPrimitives.constantTimeEqualHex(DnisHex.encode(challenge), proof.fiatShamirChallengeHex) {
+            return (false, true, "Fiat-Shamir challenge mismatch")
+        }
+        guard let header = epochHeader else {
+            // Parity with elysiumx2-dnis-container: with no local rollup attached the proof cannot be
+            // settled locally, so an otherwise valid certificate shows Amber (pending epoch sync).
+            return (false, false, "No local rollup engine attached (pending epoch sync)")
+        }
+        if header.epochNumber != proof.epochNumber { return (false, false, "Epoch \(proof.epochNumber) not settled") }
+        if !DnisPrimitives.constantTimeEqualHex(header.genesisLeaf0Hex, DnisGenesis.merkleRootHex) {
+            return (false, true, "Epoch header Leaf 0 is not the Dec 23, 2026 MERKLE_GENESIS_ROOT")
+        }
+        if !DnisPrimitives.constantTimeEqualHex(header.stateRootHex, proof.epochRootHex) {
+            return (false, true, "Epoch state root mismatch")
+        }
+        let resp = DnisPrimitives.domainHash("ElysiumX2/ZKAccept/Response/v1", [
+            proof.fiatShamirChallengeHex, header.recursiveAccumulatorHex, proof.icFingerprintHex, proof.blindedOwnerHandleHex
+        ])
+        if !DnisPrimitives.constantTimeEqualHex(DnisHex.encode(resp), proof.zkWitnessResponseHex) {
+            return (false, true, "ZK witness response mismatch")
+        }
+        return (true, false, "Settled ZK acceptance proof verified")
+    }
+}
+
+// MARK: - Internal High-Level ZK-TLS certificate + Green / Amber / Red padlock
+
+struct DnisZkTlsCertificate {
+    var version = 1
+    var certSerialHex: String
+    var distributedId: String
+    var icFingerprintHex: String
+    var swarmName: String
+    var pchGlobalHex: String
+    var pchNameHex: String
+    var dualBindHex: String
+    var notBefore: Int64
+    var notAfter: Int64
+    var ecdsaP384PublicKeyPem: String
+    var hybridPublicKeyPem: String
+    var hybridPqcPublicKeyHex: String
+    var zkAcceptanceProof: DnisZkAcceptanceProof
+    var ecdsaP384SignatureBase64: String
+    var hybridBindingSignature: DnisHybridSignature
+    var certFingerprintHex: String
+
+    init?(json: [String: Any]) {
+        guard let serial = json["certSerialHex"] as? String, let id = json["distributedId"] as? String,
+              let ic = json["icFingerprintHex"] as? String, let swarm = json["swarmName"] as? String,
+              let g = json["pchGlobalHex"] as? String, let n = json["pchNameHex"] as? String, let d = json["dualBindHex"] as? String,
+              let nb = DnisJson.int64(json["notBefore"]), let na = DnisJson.int64(json["notAfter"]),
+              let ec = json["ecdsaP384PublicKeyPem"] as? String, let hp = json["hybridPublicKeyPem"] as? String,
+              let hq = json["hybridPqcPublicKeyHex"] as? String, let proofJ = json["zkAcceptanceProof"] as? [String: Any],
+              let proof = DnisZkAcceptanceProof(json: proofJ), let sig = json["ecdsaP384SignatureBase64"] as? String,
+              let bindJ = json["hybridBindingSignature"] as? [String: Any], let bind = DnisHybridSignature(json: bindJ),
+              let fp = json["certFingerprintHex"] as? String else { return nil }
+        version = Int(DnisJson.int64(json["version"]) ?? 1)
+        certSerialHex = serial; distributedId = id; icFingerprintHex = ic; swarmName = swarm
+        pchGlobalHex = g; pchNameHex = n; dualBindHex = d; notBefore = nb; notAfter = na
+        ecdsaP384PublicKeyPem = ec; hybridPublicKeyPem = hp; hybridPqcPublicKeyHex = hq
+        zkAcceptanceProof = proof; ecdsaP384SignatureBase64 = sig; hybridBindingSignature = bind; certFingerprintHex = fp
+    }
+
+    static func parse(jsonText: String) -> DnisZkTlsCertificate? {
+        guard let obj = (try? JSONSerialization.jsonObject(with: Data(jsonText.utf8))) as? [String: Any] else { return nil }
+        if let inner = obj["certificate"] as? [String: Any] { return DnisZkTlsCertificate(json: inner) }
+        return DnisZkTlsCertificate(json: obj)
+    }
+}
+
+struct DnisPadlockChecks: Equatable {
+    var ecdsaP384Valid = false
+    var hybridBindingValid = false
+    var dualMatchValid = false
+    var icPinValid = false
+    var timeWindowValid = false
+    var zkRollupSettled = false
+    var genesisAnchorValid = false
+}
+
+struct DnisPadlockResult {
+    /// green | amber | red
+    var lockState: String
+    var reason: String
+    var distributedId: String
+    var icFingerprint: String
+    var certFingerprint: String
+    var checks: DnisPadlockChecks
+}
+
+enum DnisZkTls {
+    static func tbsDigest(_ cert: DnisZkTlsCertificate) -> [UInt8] {
+        DnisPrimitives.domainHash("ElysiumX2/HighLevelZkTLS/TBS/v1", [
+            cert.certSerialHex, cert.distributedId, cert.icFingerprintHex, cert.swarmName, cert.pchGlobalHex,
+            cert.pchNameHex, cert.dualBindHex, String(cert.notBefore), String(cert.notAfter), cert.ecdsaP384PublicKeyPem,
+            cert.hybridPublicKeyPem, cert.hybridPqcPublicKeyHex, String(cert.zkAcceptanceProof.epochNumber),
+            cert.zkAcceptanceProof.epochRootHex, cert.zkAcceptanceProof.leafHashHex
+        ])
+    }
+
+    /// Native browser verifier. The namespace follows the scheme (dnis-gopher for gopher, elysium-irc for IRC).
+    static func verify(
+        certificate cert: DnisZkTlsCertificate,
+        expectedDistributedId: String,
+        epochHeader: DnisEpochHeader? = nil,
+        swarm: DnisSwarmConfig = .publicSwarm,
+        namespace: DnisNamespace = .web,
+        nowMs: Int64 = DnisPrimitives.nowMs()
+    ) -> DnisPadlockResult {
+        var checks = DnisPadlockChecks()
+        checks.genesisAnchorValid = DnisGenesis.verifyCanonical()
+        // Accept both the bare distributed ID and full scheme URLs (https://<id>/path, gopher://..., dnis://...).
+        guard let canonical = DnisAddress.parse(expectedDistributedId)?.canonical ?? DnisAddress.normalizeDistributedId(expectedDistributedId) else {
+            return DnisPadlockResult(lockState: "red", reason: "Invalid distributed address format", distributedId: expectedDistributedId, icFingerprint: cert.icFingerprintHex, certFingerprint: cert.certFingerprintHex, checks: checks)
+        }
+        let icBuf = DnisHex.decode(cert.icFingerprintHex) ?? []
+        let proofIc = DnisHex.decode(cert.zkAcceptanceProof.icFingerprintHex) ?? []
+        checks.icPinValid = icBuf.count == 64 && cert.distributedId == canonical
+            && cert.zkAcceptanceProof.distributedId == canonical && DnisPrimitives.constantTimeEqual(icBuf, proofIc)
+
+        if icBuf.count == 64, let dual = DnisPch.computeDualMatchBundle(swarm: swarm, namespace: namespace, distributedId: canonical, icFingerprint: icBuf, suiteId: cert.hybridBindingSignature.suiteId) {
+            checks.dualMatchValid = DnisPrimitives.constantTimeEqualHex(DnisHex.encode(dual.pchGlobal), cert.pchGlobalHex)
+                && DnisPrimitives.constantTimeEqualHex(DnisHex.encode(dual.pchName), cert.pchNameHex)
+                && DnisPrimitives.constantTimeEqualHex(DnisHex.encode(dual.dualBind), cert.dualBindHex)
+        }
+
+        let tbs = tbsDigest(cert)
+        checks.ecdsaP384Valid = DnisEcdsaP384.verify(publicKeyPem: cert.ecdsaP384PublicKeyPem, message: tbs, signatureBase64: cert.ecdsaP384SignatureBase64)
+        checks.hybridBindingValid = DnisHybrid.verify(tbs, envelope: cert.hybridBindingSignature, classicalPublicKeyPem: cert.hybridPublicKeyPem, expectedPqcPublicKeyHex: cert.hybridPqcPublicKeyHex)
+        checks.timeWindowValid = nowMs >= cert.notBefore - 60_000 && nowMs <= cert.notAfter
+        let nearingExpiry = checks.timeWindowValid && cert.notAfter - nowMs < 7 * 86_400_000
+
+        let rollup = DnisRollup.verifyAcceptance(cert.zkAcceptanceProof, epochHeader: epochHeader)
+        checks.zkRollupSettled = rollup.settled
+
+        if !checks.ecdsaP384Valid || !checks.hybridBindingValid || !checks.dualMatchValid || !checks.icPinValid || !checks.timeWindowValid || rollup.hardFailure || !checks.genesisAnchorValid {
+            var reasons: [String] = []
+            if !checks.icPinValid { reasons.append("512-bit IC pin or distributed ID mismatch") }
+            if !checks.dualMatchValid { reasons.append("Dual-matched PCH_GLOBAL/PCH_NAME/DUAL_BIND mismatch") }
+            if !checks.ecdsaP384Valid { reasons.append("ECDSA P-384 leaf signature invalid") }
+            if !checks.hybridBindingValid { reasons.append("Hybrid Ed25519/ML-DSA-65 binding signature invalid") }
+            if !checks.timeWindowValid { reasons.append("Certificate expired or not yet valid") }
+            if rollup.hardFailure { reasons.append(rollup.reason) }
+            if !checks.genesisAnchorValid { reasons.append("Genesis Anchor verification failed") }
+            return DnisPadlockResult(lockState: "red", reason: reasons.joined(separator: "; "), distributedId: canonical, icFingerprint: cert.icFingerprintHex, certFingerprint: cert.certFingerprintHex, checks: checks)
+        }
+        if !checks.zkRollupSettled || nearingExpiry {
+            return DnisPadlockResult(lockState: "amber", reason: !checks.zkRollupSettled ? rollup.reason : "High-Level ZK-TLS valid but expires within 7 days", distributedId: canonical, icFingerprint: cert.icFingerprintHex, certFingerprint: cert.certFingerprintHex, checks: checks)
+        }
+        return DnisPadlockResult(lockState: "green", reason: "ElysiumX² High-Level ZK-TLS verified (dual-matched PCH + ECDSA P-384 + hybrid PQC + settled ZK rollup)", distributedId: canonical, icFingerprint: cert.icFingerprintHex, certFingerprint: cert.certFingerprintHex, checks: checks)
+    }
+}
+
+/// Local certificate store for distributed addresses (imported ZK-TLS certs + optional epoch headers).
+final class DnisCertificateStore {
+    static let shared = DnisCertificateStore()
+    private var certs: [String: DnisZkTlsCertificate] = [:]
+    private var headers: [String: DnisEpochHeader] = [:]
+    private let mutex = NSLock()
+
+    @discardableResult
+    func importCertificate(jsonText: String) -> String? {
+        guard let obj = (try? JSONSerialization.jsonObject(with: Data(jsonText.utf8))) as? [String: Any],
+              let cert = DnisZkTlsCertificate.parse(jsonText: jsonText),
+              let canonical = DnisAddress.normalizeDistributedId(cert.distributedId) else { return nil }
+        mutex.lock(); defer { mutex.unlock() }
+        certs[canonical] = cert
+        if let h = obj["epochHeader"] as? [String: Any], let header = DnisEpochHeader(json: h) { headers[canonical] = header }
+        return canonical
+    }
+
+    func certificate(for canonical: String) -> (DnisZkTlsCertificate, DnisEpochHeader?)? {
+        mutex.lock(); defer { mutex.unlock() }
+        guard let c = certs[canonical] else { return nil }
+        return (c, headers[canonical])
+    }
+
+    func removeAll() {
+        mutex.lock(); defer { mutex.unlock() }
+        certs.removeAll(); headers.removeAll()
+    }
+}
+
+/// Padlock evaluation for a distributed address as typed/navigated in the browser.
+enum DnisPadlock {
+    static func evaluate(address: String, store: DnisCertificateStore = .shared, daemon: DnisDaemonController = .shared, nowMs: Int64 = DnisPrimitives.nowMs()) -> DnisPadlockResult? {
+        guard let parsed = DnisAddress.parse(address) else { return nil }
+        guard let (cert, header) = store.certificate(for: parsed.canonical) else {
+            var checks = DnisPadlockChecks()
+            checks.genesisAnchorValid = DnisGenesis.verifyCanonical()
+            return DnisPadlockResult(lockState: "amber", reason: "No Internal High-Level ZK-TLS certificate imported yet for \(parsed.canonical)", distributedId: parsed.canonical, icFingerprint: "", certFingerprint: "", checks: checks)
+        }
+        var result = DnisZkTls.verify(certificate: cert, expectedDistributedId: parsed.canonical, epochHeader: header, namespace: DnisNamespace.forScheme(parsed.scheme), nowMs: nowMs)
+        if result.lockState == "green" && (!daemon.enabled || daemon.reconnectState == "OFFLINE") {
+            result.lockState = "amber"
+            result.reason = daemon.enabled
+                ? "ZK-TLS certificate valid; DNIS daemon is offline (fail-closed, zero clearnet fallback)"
+                : "ZK-TLS certificate valid; optional DNIS daemon is off"
+        }
+        return result
+    }
+}
+
+// MARK: - Optional DNIS daemon + Zero-IP-Leak Intermittent Reconnect & Resume Protocol
+//
+// DNIS has zero persistent network nodes. When the local daemon idles or loses connectivity the
+// hosted site goes offline fail-closed with zero clearnet IP fallback.
+//   OFFLINE -> VALIDATING_LOCAL -> REBUILDING_CLOVES -> ONLINE | SOLO_LOCAL
+
+struct DnisLocalDaemonState {
+    var distributedId: String
+    var handle: String
+    var icFingerprintHex: String
+    var bhc: DnisBrowserHandshakeCertificate
+    var ceremony: DnisIdentity.Ceremony
+    var containerKeyPair: DnisHybridKeyPair
+    var genesisAnchorHex: String
+    var merkleGenesisRootHex: String
+    var lastEpoch: Int
+    var swarm: DnisSwarmConfig = .publicSwarm
+    /// "2+2" (4 hops) or "3+3" (6 hops)
+    var hopProfile: String = "2+2"
+}
+
+struct DnisSshBinding {
+    var handle: String
+    var distributedId: String
+    var bindHost = "127.0.0.1"
+    var port: Int
+    var sshUser = "elysium"
+    var identityFilePath: String
+    var configFilePath: String
+    var sshCommand: String
+    var termuxProxyCommand: String
+    var passwordAuthDisabled = true
+}
+
+/// Localhost-only (127.0.0.1:2222, 2223, ...) key-only SSH multiplexer.
+final class DnisLocalhostSshMultiplexer {
+    static let basePort = 2222
+    private var nextPort = DnisLocalhostSshMultiplexer.basePort
+    private var bindings: [String: DnisSshBinding] = [:]
+
+    func allocateBinding(handle: String, distributedId: String, homeDir: String = "~") -> DnisSshBinding? {
+        let clean = handle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().map { ch -> Character in
+            let s = ch.unicodeScalars.first!
+            let ok = (s.value >= 0x61 && s.value <= 0x7a) || (s.value >= 0x30 && s.value <= 0x39) || s.value == 0x2d
+            return ok ? ch : "-"
+        }
+        let cleanHandle = String(clean)
+        guard let canonical = DnisAddress.normalizeDistributedId(distributedId) else { return nil }
+        if let existing = bindings[cleanHandle] { return existing }
+        let port = nextPort
+        nextPort += 1
+        let config = "\(homeDir)/.ssh/config.d/elysium-\(cleanHandle).conf"
+        let b = DnisSshBinding(
+            handle: cleanHandle, distributedId: canonical, port: port,
+            identityFilePath: "\(homeDir)/.ssh/elysium_\(cleanHandle)_ed25519",
+            configFilePath: config,
+            sshCommand: "ssh -F \(config) elysium-\(cleanHandle)",
+            termuxProxyCommand: "dnis-termux proxy --id \(canonical) --port \(port)"
+        )
+        bindings[cleanHandle] = b
+        return b
+    }
+
+    static func renderSshConfig(_ b: DnisSshBinding) -> String {
+        [
+            "# ElysiumX² DNIS Localhost-Only SSH Binding for \(b.distributedId)",
+            "Host elysium-\(b.handle)",
+            "  HostName \(b.bindHost)",
+            "  Port \(b.port)",
+            "  User \(b.sshUser)",
+            "  IdentityFile \(b.identityFilePath)",
+            "  IdentitiesOnly yes",
+            "  PasswordAuthentication no",
+            "  KbdInteractiveAuthentication no",
+            "  StrictHostKeyChecking accept-new",
+            "  ServerAliveInterval 20",
+            "  ServerAliveCountMax 3",
+            "  # Termux optional ProxyCommand: \(b.termuxProxyCommand)",
+            ""
+        ].joined(separator: "\n")
+    }
+}
+
+struct DnisGarlicLease: Equatable {
+    var leaseId: String
+    var gatewayHopId: String
+    var tunnelId: String
+    var expiresAt: Int64
+}
+
+/// ChaCha20-Poly1305 encrypted 6-lease garlic lease set (parity with elysiumx2-dnis-container transport/garlic.ts).
+struct DnisEncryptedLeaseSet: Equatable {
+    var distributedId: String
+    var dayBucket: String
+    var publishedAt: Int64
+    var expiresAt: Int64
+    var leaseCount: Int
+    var nonceHex: String
+    var authTagHex: String
+    var encryptedLeases: [UInt8]
+}
+
+struct DnisLeaseAnnouncement {
+    var epoch: Int
+    var distributedId: String
+    var icFingerprintHex: String
+    var genesisAnchorHex: String
+    var leaseSet: DnisEncryptedLeaseSet
+    var announcedAt: Int64
+    var signature: DnisHybridSignature
+}
+
+struct DnisReconnectAudit {
+    var state: String
+    var stateHistory: [String]
+    var socketsOpenedBeforeValidation: Int
+    var clearnetProbesAttempted = 0
+    var clearnetFallbackUsed = false
+    var localValidationPassed: Bool
+    var freshHopIds: [String]
+    var epochBroadcast: DnisLeaseAnnouncement?
+    var syntheticIpv4: String?
+    var localhostSsh: DnisSshBinding?
+    var soloBootstrapOperational: Bool
+    var backoffMs: Int
+    var reason: String
+}
+
+final class DnisReconnectManager {
+    private(set) var state = "OFFLINE"
+    private(set) var currentEpoch: Int
+    private var reconnectAttempts = 0
+    private(set) var activeHopIds: [String] = []
+    private var bridgePins: [String: (ipv4: String, ic: String)] = [:]
+    private var nextBridgeOffset = 0
+    let sshMux: DnisLocalhostSshMultiplexer
+
+    init(initialEpoch: Int = 1, sshMux: DnisLocalhostSshMultiplexer = DnisLocalhostSshMultiplexer()) {
+        currentEpoch = initialEpoch
+        self.sshMux = sshMux
+    }
+
+    /// Jittered exponential backoff (base 1s, max 60s, +/-25% jitter). Zero clearnet DNS/IP probes.
+    static func computeJitteredBackoffMs(attempt: Int, baseMs: Double = 1000, maxMs: Double = 60_000, jitterFraction: Double = Double.random(in: 0..<1)) -> Int {
+        let safe = Double(max(0, attempt))
+        let exp = min(maxMs, baseMs * pow(2, safe))
+        let clamped = max(0, min(1, jitterFraction))
+        let factor = 0.75 + clamped * 0.5
+        return Int((min(maxMs, exp * factor)).rounded())
+    }
+
+    /// Fail-closed idle/disconnect transition: drops active garlic hops immediately, zero clearnet fallback.
+    @discardableResult
+    func goOffline() -> String {
+        activeHopIds = []
+        state = "OFFLINE"
+        return state
+    }
+
+    private func syntheticIpv4(for canonical: String, ic: String) -> String? {
+        if let existing = bridgePins[canonical] {
+            return existing.ic == ic ? existing.ipv4 : nil
+        }
+        let offset = nextBridgeOffset
+        nextBridgeOffset += 1
+        let third = offset / 254
+        let fourth = (offset % 254) + 1
+        let second = 64 + third / 256
+        let ip = "100.\(second).\(third % 256).\(fourth)"
+        bridgePins[canonical] = (ip, ic)
+        return ip
+    }
+
+    func resumeFromLocalState(localState: DnisLocalDaemonState, onlinePeerCount: Int, nowMs: Int64 = DnisPrimitives.nowMs(), jitterFraction: Double? = nil) -> DnisReconnectAudit {
+        var history = [state]
+        let socketsBefore = 0
+        let jitter = jitterFraction ?? Double.random(in: 0..<1)
+
+        func failClosed(_ reason: String, _ hist: inout [String]) -> DnisReconnectAudit {
+            state = "OFFLINE"
+            hist.append(state)
+            activeHopIds = []
+            let backoff = DnisReconnectManager.computeJitteredBackoffMs(attempt: reconnectAttempts, jitterFraction: jitter)
+            reconnectAttempts += 1
+            return DnisReconnectAudit(state: state, stateHistory: hist, socketsOpenedBeforeValidation: socketsBefore, localValidationPassed: false, freshHopIds: [], soloBootstrapOperational: false, backoffMs: backoff, reason: reason)
+        }
+
+        // Step 1: VALIDATING_LOCAL — strictly before opening any network socket.
+        state = "VALIDATING_LOCAL"
+        history.append(state)
+
+        let bhcCheck = DnisIdentity.verifyBrowserHandshake(localState.bhc, swarm: localState.swarm, nowMs: nowMs)
+        if !bhcCheck.valid {
+            return failClosed("FAIL_CLOSED_LOCAL_VALIDATION: Browser Handshake Certificate invalid (\(bhcCheck.reason))", &history)
+        }
+        let genesisCheck = DnisGenesis.verify(
+            pchGlobal: DnisPch.computePchGlobal(localState.swarm, .rollup),
+            presentedGenesisAnchorHex: localState.genesisAnchorHex,
+            presentedMerkleGenesisRootHex: localState.merkleGenesisRootHex
+        )
+        if !genesisCheck.valid {
+            return failClosed("FAIL_CLOSED_LOCAL_VALIDATION: \(genesisCheck.reason)", &history)
+        }
+        guard let icBuf = DnisHex.decode(localState.icFingerprintHex), icBuf.count == 64,
+              let canonical = DnisAddress.normalizeDistributedId(localState.distributedId),
+              let dual = DnisPch.computeDualMatchBundle(swarm: localState.swarm, namespace: .web, distributedId: canonical, icFingerprint: icBuf) else {
+            return failClosed("FAIL_CLOSED_LOCAL_VALIDATION: Dual-match PCH or IC pin mismatch (malformed local state)", &history)
+        }
+        let dualOk = DnisPrimitives.constantTimeEqualHex(localState.ceremony.pchGlobalHex, DnisHex.encode(dual.pchGlobal))
+            && DnisPrimitives.constantTimeEqualHex(localState.ceremony.pchNameHex, DnisHex.encode(dual.pchName))
+            && DnisPrimitives.constantTimeEqualHex(localState.ceremony.dualBindHex, DnisHex.encode(dual.dualBind))
+            && localState.ceremony.icFingerprintHex == localState.icFingerprintHex
+            && localState.ceremony.distributedId == canonical
+        if !dualOk {
+            return failClosed("FAIL_CLOSED_LOCAL_VALIDATION: Dual-match PCH or IC pin mismatch (DUAL_BIND_MISMATCH)", &history)
+        }
+
+        // Step 2: REBUILDING_CLOVES — rotate fresh ephemeral garlic hops & rebind local bridge + SSH.
+        state = "REBUILDING_CLOVES"
+        history.append(state)
+        let hopCount = localState.hopProfile == "3+3" ? 6 : 4
+        let epochSeed = DnisHex.encode(DnisPrimitives.randomBytes(6))
+        activeHopIds = (0..<hopCount).map { "ephemeral-hop-\(epochSeed)-\($0)" }
+        let freshHopIds = activeHopIds
+        guard let ipv4 = syntheticIpv4(for: canonical, ic: localState.icFingerprintHex) else {
+            return failClosed("FAIL_CLOSED_LOCAL_VALIDATION: IDENTITY_PIN_MISMATCH on synthetic bridge", &history)
+        }
+        let ssh = sshMux.allocateBinding(handle: localState.handle, distributedId: canonical)
+
+        // Step 3: SOLO_LOCAL vs ONLINE
+        if onlinePeerCount <= 0 {
+            state = "SOLO_LOCAL"
+            history.append(state)
+            let backoff = DnisReconnectManager.computeJitteredBackoffMs(attempt: reconnectAttempts, jitterFraction: jitter)
+            reconnectAttempts += 1
+            return DnisReconnectAudit(state: state, stateHistory: history, socketsOpenedBeforeValidation: socketsBefore, localValidationPassed: true, freshHopIds: freshHopIds, syntheticIpv4: ipv4, localhostSsh: ssh, soloBootstrapOperational: true, backoffMs: backoff, reason: "SOLO_LOCAL: 0 swarm peers online; silent jittered backoff active with zero clearnet probes while localhost BusyBox SSH & Solo Bootstrap remain operational")
+        }
+
+        currentEpoch = max(currentEpoch, localState.lastEpoch) + 1
+        reconnectAttempts = 0
+        let genesis = DnisGenesis.deriveSwarm(localState.swarm)
+        guard let built = DnisReconnectManager.buildEncryptedLeaseSet(distributedId: localState.distributedId, icFingerprintHex: localState.icFingerprintHex, gatewayHopIds: freshHopIds, nowMs: nowMs) else {
+            return failClosed("FAIL_CLOSED_LOCAL_VALIDATION: IDENTITY_PIN_MISMATCH on encrypted lease set", &history)
+        }
+        let leaseSet = built.leaseSet
+        let digest = DnisPrimitives.domainHash("ElysiumX2/Reconnect/LeaseAnnounce/v1", [
+            String(currentEpoch), localState.distributedId, localState.icFingerprintHex, genesis.genesisAnchorHex, leaseSet.dayBucket, leaseSet.nonceHex
+        ])
+        let signature = DnisHybrid.sign(digest, keyPair: localState.containerKeyPair)
+        let announcement = DnisLeaseAnnouncement(epoch: currentEpoch, distributedId: localState.distributedId, icFingerprintHex: localState.icFingerprintHex, genesisAnchorHex: genesis.genesisAnchorHex, leaseSet: leaseSet, announcedAt: nowMs, signature: signature)
+        state = "ONLINE"
+        history.append(state)
+        return DnisReconnectAudit(state: state, stateHistory: history, socketsOpenedBeforeValidation: socketsBefore, localValidationPassed: true, freshHopIds: freshHopIds, epochBroadcast: announcement, syntheticIpv4: ipv4, localhostSsh: ssh, soloBootstrapOperational: true, backoffMs: 0, reason: "ONLINE: Resumed at epoch \(currentEpoch) over \(hopCount) fresh ephemeral garlic hops with zero clearnet IP leakage")
+    }
+
+    static let leaseCount = 6
+    static let leaseTtlMs: Int64 = 10 * 60 * 1000
+
+    static func leasesJson(_ leases: [DnisGarlicLease]) -> String {
+        "[" + leases.map { l in
+            "{\"leaseId\":\(DnisJson.quote(l.leaseId)),\"gatewayHopId\":\(DnisJson.quote(l.gatewayHopId)),\"tunnelId\":\(DnisJson.quote(l.tunnelId)),\"expiresAt\":\(l.expiresAt)}"
+        }.joined(separator: ",") + "]"
+    }
+
+    /// Builds the ChaCha20-Poly1305 encrypted lease set; its nonce is what the gossip lease announcement signs.
+    static func buildEncryptedLeaseSet(distributedId: String, icFingerprintHex: String, gatewayHopIds: [String], nowMs: Int64 = DnisPrimitives.nowMs()) -> (leaseSet: DnisEncryptedLeaseSet, leases: [DnisGarlicLease])? {
+        guard let ic = DnisHex.decode(icFingerprintHex) else { return nil }
+        let dayBucket = utcDayBucket(nowMs)
+        var leases: [DnisGarlicLease] = []
+        for i in 0..<leaseCount {
+            let leaseId = DnisHex.encode(Array(DnisPrimitives.domainHash("ElysiumX2/Lease", [distributedId, dayBucket, String(i)]).prefix(8)))
+            let hop = gatewayHopIds.isEmpty ? "hop-\(i)" : gatewayHopIds[i % gatewayHopIds.count]
+            leases.append(DnisGarlicLease(leaseId: leaseId, gatewayHopId: hop, tunnelId: DnisHex.encode(DnisPrimitives.randomBytes(8)), expiresAt: nowMs + leaseTtlMs))
+        }
+        let key = DnisPrimitives.hkdfSha3_256(ikm: ic, tag: "ElysiumX2/LeaseSet/DailyKey/v1", context: Array("\(distributedId):\(dayBucket)".utf8), length: 32)
+        let nonce = DnisPrimitives.randomBytes(12)
+        let sealed = Aead.chaSeal(key: key, nonce: nonce, plain: Array(leasesJson(leases).utf8), aad: Array("\(distributedId):\(dayBucket)".utf8))
+        let set = DnisEncryptedLeaseSet(distributedId: distributedId, dayBucket: dayBucket, publishedAt: nowMs, expiresAt: nowMs + leaseTtlMs, leaseCount: leases.count, nonceHex: DnisHex.encode(nonce), authTagHex: DnisHex.encode(Array(sealed.suffix(16))), encryptedLeases: Array(sealed.dropLast(16)))
+        return (set, leases)
+    }
+
+    /// Decrypts and authenticates a lease set; returns nil on authentication failure.
+    static func decryptLeaseSet(_ leaseSet: DnisEncryptedLeaseSet, icFingerprintHex: String) -> [DnisGarlicLease]? {
+        guard let ic = DnisHex.decode(icFingerprintHex), let nonce = DnisHex.decode(leaseSet.nonceHex), let tag = DnisHex.decode(leaseSet.authTagHex) else { return nil }
+        let key = DnisPrimitives.hkdfSha3_256(ikm: ic, tag: "ElysiumX2/LeaseSet/DailyKey/v1", context: Array("\(leaseSet.distributedId):\(leaseSet.dayBucket)".utf8), length: 32)
+        guard let plain = Aead.chaOpen(key: key, nonce: nonce, sealed: leaseSet.encryptedLeases + tag, aad: Array("\(leaseSet.distributedId):\(leaseSet.dayBucket)".utf8)),
+              let arr = (try? JSONSerialization.jsonObject(with: Data(plain))) as? [[String: Any]] else { return nil }
+        return arr.compactMap { o in
+            guard let a = o["leaseId"] as? String, let b = o["gatewayHopId"] as? String, let c = o["tunnelId"] as? String, let d = DnisJson.int64(o["expiresAt"]) else { return nil }
+            return DnisGarlicLease(leaseId: a, gatewayHopId: b, tunnelId: c, expiresAt: d)
+        }
+    }
+
+    static func utcDayBucket(_ ms: Int64) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: Date(timeIntervalSince1970: Double(ms) / 1000))
+    }
+
+    /// Verify a received epoch lease announcement (hybrid signature + Genesis binding).
+    static func verifyLeaseAnnouncement(_ a: DnisLeaseAnnouncement, containerPublicKeyPem: String, containerPqcPublicKeyHex: String) -> Bool {
+        guard DnisPrimitives.constantTimeEqualHex(a.genesisAnchorHex, DnisGenesis.anchorHex) else { return false }
+        let digest = DnisPrimitives.domainHash("ElysiumX2/Reconnect/LeaseAnnounce/v1", [
+            String(a.epoch), a.distributedId, a.icFingerprintHex, a.genesisAnchorHex, a.leaseSet.dayBucket, a.leaseSet.nonceHex
+        ])
+        return DnisHybrid.verify(digest, envelope: a.signature, classicalPublicKeyPem: containerPublicKeyPem, expectedPqcPublicKeyHex: containerPqcPublicKeyHex)
+    }
+}
+
+/// Browser-level optional DNIS daemon toggle. Off by default; persisted locally.
+final class DnisDaemonController {
+    static let shared = DnisDaemonController()
+    static let defaultsKey = "elysiumx2.dnis.daemonEnabled"
+    private let mutex = NSLock()
+    private var enabledFlag: Bool
+    let reconnect = DnisReconnectManager()
+    private(set) var lastAudit: DnisReconnectAudit?
+    var localState: DnisLocalDaemonState?
+
+    init() {
+        enabledFlag = UserDefaults.standard.bool(forKey: DnisDaemonController.defaultsKey)
+    }
+
+    var enabled: Bool {
+        mutex.lock(); defer { mutex.unlock() }
+        return enabledFlag
+    }
+
+    var reconnectState: String {
+        mutex.lock(); defer { mutex.unlock() }
+        return reconnect.state
+    }
+
+    /// Live confirmation: daemon is "running" only when enabled and the Genesis Anchor verifies offline.
+    func setEnabled(_ on: Bool) {
+        mutex.lock()
+        enabledFlag = on
+        mutex.unlock()
+        UserDefaults.standard.set(on, forKey: DnisDaemonController.defaultsKey)
+        if !on { goOffline() }
+    }
+
+    func goOffline() {
+        mutex.lock(); defer { mutex.unlock() }
+        reconnect.goOffline()
+    }
+
+    @discardableResult
+    func resume(onlinePeerCount: Int) -> DnisReconnectAudit? {
+        mutex.lock(); defer { mutex.unlock() }
+        guard enabledFlag, let local = localState else { return nil }
+        let audit = reconnect.resumeFromLocalState(localState: local, onlinePeerCount: onlinePeerCount)
+        lastAudit = audit
+        return audit
+    }
+
+    func confirmation() -> (running: Bool, message: String) {
+        let genesisOk = DnisGenesis.verifyCanonical()
+        if !enabled {
+            return (false, "DNIS daemon toggle is off. Browser operates normally without hosting a local DNIS node.")
+        }
+        let st = reconnectState
+        if genesisOk && (st == "ONLINE" || st == "SOLO_LOCAL") {
+            return (true, "Local DNIS daemon confirmed running (\(st)) with Dec 23, 2026 Genesis Anchor verified (zero persistent network nodes required).")
+        }
+        if st == "OFFLINE" {
+            return (false, "DNIS daemon toggle enabled; daemon is offline fail-closed (zero clearnet IP fallback) until local BHC / IC_container / PCHMessageStart / Genesis validation passes.")
+        }
+        return (false, "DNIS daemon toggle enabled; reconnect state \(st).")
+    }
+}
+
+// MARK: - Guided 6-Step In-Browser Onboarding & BusyBox SSH Credential Pack
+
+struct DnisNameCard {
+    var containerHandle: String
+    var distributedId: String
+    var icShortFingerprint: String
+    var localhostEndpoint: String
+    var sshCommand: String
+    var termuxCommand: String
+    var sshConfigSnippet: String
+    var tierMb: Int
+    var flavor: String
+}
+
+struct DnisSshCredentialPack {
+    /// Ed25519 SSH client private key (PKCS8 PEM) — saved locally for the user's SSH login.
+    var clientPrivateKeyPem: String
+    /// Ed25519 SSH client public key (SPKI PEM) — injected into BusyBox authorized_keys.
+    var clientPublicKeyPem: String
+    /// OpenSSH-format public key line for authorized_keys.
+    var clientAuthorizedKeyLine: String
+    /// SHA-256 pinned BusyBox SSH host key fingerprint ("SHA256:<base64>").
+    var pinnedHostKeyFingerprint: String
+    var binding: DnisSshBinding
+    var sshConfigSnippet: String
+    var nameCard: DnisNameCard
+}
+
+struct DnisImportDescriptor {
+    let repository = "mickpister/elysiumx2-dnis-container"
+    let repositoryUrl = "https://github.com/mickpister/elysiumx2-dnis-container"
+    let branch = "main"
+    var genesisAnchorHex: String
+    var merkleGenesisRootHex: String
+    var distributedId: String
+    var issuedAt: Int64
+    var descriptorDigestHex: String
+    var signature: DnisHybridSignature
+}
+
+struct DnisOnboardingResult {
+    // Step 1
+    var daemonEnabledByUser: Bool
+    var daemonRunning: Bool
+    var daemonMessage: String
+    var genesisVerified: Bool
+    // Step 2
+    var networkToken: DnisBrowserHandshakeBundle
+    // Step 3
+    var distributedId: String
+    var icFingerprintHex: String
+    var pchGlobalHex: String
+    var pchNameHex: String
+    var dualBindHex: String
+    var ceremony: DnisIdentity.Ceremony
+    var containerKeyPair: DnisHybridKeyPair
+    var delegation: DnisIdentity.OwnerDelegation?
+    let centralRegistryQueried = false
+    let persistentNodesRequired = false
+    // Step 4
+    var importDescriptor: DnisImportDescriptor
+    // Step 5
+    var sshCredentials: DnisSshCredentialPack
+    // Step 6
+    var flavorAlias: String
+    var canonicalFlavor: String
+    var installCommand: String
+}
+
+enum DnisOnboarding {
+    static let flavorAliases = ["alpine", "void", "debian", "ubuntu", "devuan"]
+    static let flavorMap: [String: String] = [
+        "alpine": "alpine", "void": "void-musl", "debian": "debian-slim", "ubuntu": "ubuntu-minimal", "devuan": "devuan-slim"
+    ]
+    static let tierSizes = [150, 250, 500]
+
+    static func canonicalFlavor(_ alias: String) -> String? { flavorMap[alias.lowercased()] }
+
+    /// Step 6: ready-to-paste install command for inside the BusyBox SSH shell.
+    static func installCommand(flavor alias: String, webStack: String = "nginx", mailStack: String = "none") -> String? {
+        guard let canonical = canonicalFlavor(alias) else { return nil }
+        return "./scripts/elysium-install.sh \(canonical) \(webStack) \(mailStack)"
+    }
+
+    /// OpenSSH wire-format public key blob: string "ssh-ed25519" || string key.
+    static func sshEd25519Blob(_ pub: [UInt8]) -> [UInt8] {
+        let name = Array("ssh-ed25519".utf8)
+        func str(_ b: [UInt8]) -> [UInt8] {
+            [UInt8(b.count >> 24), UInt8((b.count >> 16) & 0xff), UInt8((b.count >> 8) & 0xff), UInt8(b.count & 0xff)] + b
+        }
+        return str(name) + str(pub)
+    }
+
+    /// Step 5: complete BusyBox SSH Ed25519 credential bundle.
+    static func sshCredentialPack(handle: String, distributedId: String, icFingerprintHex: String, tierMb: Int, flavor: String, mux: DnisLocalhostSshMultiplexer) -> DnisSshCredentialPack? {
+        guard let binding = mux.allocateBinding(handle: handle, distributedId: distributedId) else { return nil }
+        let clientSeed = DnisEd25519.generateSeed()
+        let clientPub = DnisEd25519.publicKey(seed: clientSeed)
+        let hostSeed = DnisEd25519.generateSeed()
+        let hostPub = DnisEd25519.publicKey(seed: hostSeed)
+        let hostDer = DnisPem.ed25519SpkiPrefix + hostPub
+        let fp = "SHA256:" + Data(DnisPrimitives.sha256(hostDer)).base64EncodedString().replacingOccurrences(of: "=", with: "")
+        let config = DnisLocalhostSshMultiplexer.renderSshConfig(binding)
+        let card = DnisNameCard(
+            containerHandle: "elysium-\(binding.handle)",
+            distributedId: binding.distributedId,
+            icShortFingerprint: String(icFingerprintHex.prefix(16)),
+            localhostEndpoint: "\(binding.bindHost):\(binding.port)",
+            sshCommand: binding.sshCommand,
+            termuxCommand: "ssh -o ProxyCommand=\"\(binding.termuxProxyCommand)\" \(binding.sshUser)@\(binding.distributedId)",
+            sshConfigSnippet: config,
+            tierMb: tierMb,
+            flavor: flavor
+        )
+        return DnisSshCredentialPack(
+            clientPrivateKeyPem: DnisPem.ed25519PrivatePem(seed: clientSeed),
+            clientPublicKeyPem: DnisPem.ed25519PublicPem(clientPub),
+            clientAuthorizedKeyLine: "ssh-ed25519 " + Data(sshEd25519Blob(clientPub)).base64EncodedString() + " elysium-\(binding.handle)",
+            pinnedHostKeyFingerprint: fp,
+            binding: binding,
+            sshConfigSnippet: config,
+            nameCard: card
+        )
+    }
+
+    /// Runs the complete guided flow offline with zero central registries and zero persistent nodes.
+    static func run(
+        label: String,
+        tierMb: Int = 250,
+        flavor: String = "alpine",
+        daemon: DnisDaemonController = .shared,
+        sshMux: DnisLocalhostSshMultiplexer = DnisLocalhostSshMultiplexer(),
+        powDifficultyBits: Int = 10,
+        kdfCost: Int = 1024,
+        webStack: String = "nginx",
+        mailStack: String = "none"
+    ) -> DnisOnboardingResult? {
+        guard let canonicalFlavor = canonicalFlavor(flavor), tierSizes.contains(tierMb) else { return nil }
+        let swarm = DnisSwarmConfig.publicSwarm
+
+        // Step 1: optional DNIS daemon toggle & live confirmation
+        let confirm = daemon.confirmation()
+        let genesisOk = DnisGenesis.verifyCanonical()
+
+        // Step 2: network-wide token issuance (Browser Handshake Certificate)
+        let token = DnisIdentity.createBrowserHandshake(swarm: swarm)
+
+        // Step 3: cryptographic self-unique DNIS name registration
+        guard let bundle = DnisIdentity.runBusyBoxPowCeremony(label: label, bhc: token.certificate, swarm: swarm, powDifficultyBits: powDifficultyBits, kdfCost: kdfCost) else { return nil }
+        let delegation = DnisIdentity.createOwnerDelegation(bhc: token, ceremony: bundle.ceremony, ownerBlindingFactorHex: bundle.ownerBlindingFactorHex)
+        let genesis = DnisGenesis.deriveSwarm(swarm)
+        guard let ic = DnisHex.decode(bundle.ceremony.icFingerprintHex),
+              let dual = DnisPch.computeDualMatchBundle(swarm: swarm, namespace: .web, distributedId: bundle.ceremony.distributedId, icFingerprint: ic) else { return nil }
+
+        // Step 4: signed in-browser import descriptor for mickpister/elysiumx2-dnis-container
+        let issuedAt = DnisPrimitives.nowMs()
+        let digest = DnisPrimitives.domainHash("ElysiumX2/Onboarding/ImportDescriptor/v1", [
+            "mickpister/elysiumx2-dnis-container", "main", genesis.genesisAnchorHex, genesis.merkleGenesisRootHex,
+            bundle.ceremony.distributedId, String(issuedAt)
+        ])
+        let digestHex = DnisHex.encode(digest)
+        let descriptor = DnisImportDescriptor(
+            genesisAnchorHex: genesis.genesisAnchorHex, merkleGenesisRootHex: genesis.merkleGenesisRootHex,
+            distributedId: bundle.ceremony.distributedId, issuedAt: issuedAt, descriptorDigestHex: digestHex,
+            signature: DnisHybrid.sign(Array(digestHex.utf8), keyPair: token.privateKeyPair)
+        )
+
+        // Step 5: complete BusyBox SSH credential pack
+        guard let ssh = sshCredentialPack(handle: label, distributedId: bundle.ceremony.distributedId, icFingerprintHex: bundle.ceremony.icFingerprintHex, tierMb: tierMb, flavor: canonicalFlavor, mux: sshMux) else { return nil }
+
+        // Step 6: ready-to-paste flavor install command
+        let command = installCommand(flavor: flavor, webStack: webStack, mailStack: mailStack) ?? ""
+
+        // Persist the local daemon state so the reconnect protocol can resume local-first.
+        daemon.localState = DnisLocalDaemonState(
+            distributedId: bundle.ceremony.distributedId, handle: bundle.ceremony.label, icFingerprintHex: bundle.ceremony.icFingerprintHex,
+            bhc: token.certificate, ceremony: bundle.ceremony, containerKeyPair: bundle.containerKeyPair,
+            genesisAnchorHex: genesis.genesisAnchorHex, merkleGenesisRootHex: genesis.merkleGenesisRootHex, lastEpoch: 1
+        )
+
+        return DnisOnboardingResult(
+            daemonEnabledByUser: daemon.enabled, daemonRunning: confirm.running, daemonMessage: confirm.message, genesisVerified: genesisOk,
+            networkToken: token,
+            distributedId: bundle.ceremony.distributedId, icFingerprintHex: bundle.ceremony.icFingerprintHex,
+            pchGlobalHex: DnisHex.encode(dual.pchGlobal), pchNameHex: DnisHex.encode(dual.pchName), dualBindHex: DnisHex.encode(dual.dualBind),
+            ceremony: bundle.ceremony, containerKeyPair: bundle.containerKeyPair, delegation: delegation,
+            importDescriptor: descriptor, sshCredentials: ssh,
+            flavorAlias: flavor.lowercased(), canonicalFlavor: canonicalFlavor, installCommand: command
+        )
+    }
+
+    static func verifyImportDescriptor(_ d: DnisImportDescriptor, bhc: DnisBrowserHandshakeCertificate) -> Bool {
+        let digest = DnisPrimitives.domainHash("ElysiumX2/Onboarding/ImportDescriptor/v1", [
+            d.repository, d.branch, d.genesisAnchorHex, d.merkleGenesisRootHex, d.distributedId, String(d.issuedAt)
+        ])
+        guard DnisPrimitives.constantTimeEqualHex(DnisHex.encode(digest), d.descriptorDigestHex),
+              DnisPrimitives.constantTimeEqualHex(d.genesisAnchorHex, DnisGenesis.anchorHex),
+              DnisPrimitives.constantTimeEqualHex(d.merkleGenesisRootHex, DnisGenesis.merkleRootHex) else { return false }
+        return DnisHybrid.verify(Array(d.descriptorDigestHex.utf8), envelope: d.signature, classicalPublicKeyPem: bhc.classicalPublicKeyPem, expectedPqcPublicKeyHex: bhc.pqcPublicKeyHex)
+    }
+}
+
+/// Holds the latest guided onboarding run for the elysium://dnis page.
+final class DnisOnboardingSession {
+    static let shared = DnisOnboardingSession()
+    private let mutex = NSLock()
+    private var latest: DnisOnboardingResult?
+    private var lastError: String?
+    let sshMux = DnisLocalhostSshMultiplexer()
+    var selectedFlavor = "alpine"
+    var selectedTier = 250
+
+    var result: DnisOnboardingResult? {
+        mutex.lock(); defer { mutex.unlock() }
+        return latest
+    }
+
+    var error: String? {
+        mutex.lock(); defer { mutex.unlock() }
+        return lastError
+    }
+
+    func register(label: String) {
+        let r = DnisOnboarding.run(label: label, tierMb: selectedTier, flavor: selectedFlavor, sshMux: sshMux)
+        mutex.lock(); defer { mutex.unlock() }
+        latest = r
+        lastError = r == nil ? "Invalid label '\(label)'. Use 1–32 lowercase letters, digits or hyphens." : nil
+    }
+
+    func selectFlavor(_ f: String) {
+        guard DnisOnboarding.flavorAliases.contains(f) else { return }
+        mutex.lock(); defer { mutex.unlock() }
+        selectedFlavor = f
+        if var r = latest, let cmd = DnisOnboarding.installCommand(flavor: f), let canonical = DnisOnboarding.canonicalFlavor(f) {
+            r.flavorAlias = f
+            r.canonicalFlavor = canonical
+            r.installCommand = cmd
+            r.sshCredentials.nameCard.flavor = canonical
+            latest = r
+        }
+    }
+
+    func selectTier(_ t: Int) {
+        guard DnisOnboarding.tierSizes.contains(t) else { return }
+        mutex.lock(); defer { mutex.unlock() }
+        selectedTier = t
+        if var r = latest {
+            r.sshCredentials.nameCard.tierMb = t
+            latest = r
+        }
+    }
+
+    static func escapeHtml(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
+    /// HTML body for elysium://dnis (GUI toggle + 6 guided steps).
+    func renderHtml(currentAddress: String?) -> String {
+        let e = DnisOnboardingSession.escapeHtml
+        let daemon = DnisDaemonController.shared
+        let confirm = daemon.confirmation()
+        let genesis = DnisGenesis.deriveSwarm()
+        var html = """
+        <div class="card">
+          <div class="badge">DNIS · Distributed Address Network ID</div>
+          <h3>Optional DNIS Daemon &amp; BusyBox Container Onboarding</h3>
+          <p class="muted">Additive to normal web surfing and the existing PQC overlay / Certbot lock tiers. Pure distributed network IDs use the form <code>&lt;label&gt;.&lt;14-char-Base58-ID&gt;</code> over <code>https://</code>, <code>gopher://</code>, <code>elysium-irc://</code> and <code>dnis://</code>. DNIS has no persistent network nodes and no central registry.</p>
+          <p><strong>Genesis statement:</strong> \(e(genesis.statement))</p>
+          <p style="word-break:break-all"><strong>GENESIS_ANCHOR:</strong> <code>\(genesis.genesisAnchorHex)</code><br><strong>MERKLE_GENESIS_ROOT (Leaf 0):</strong> <code>\(genesis.merkleGenesisRootHex)</code><br><strong>Offline verification:</strong> \(DnisGenesis.verifyCanonical() ? "✅ verified" : "❌ failed")</p>
+        </div>
+        """
+        if let addr = currentAddress, let parsed = DnisAddress.parse(addr), let pad = DnisPadlock.evaluate(address: addr) {
+            html += """
+            <div class="card"><h3>DNIS ZK-TLS Padlock for \(e(parsed.canonical))</h3>
+            <p>State: <strong style="color:\(pad.lockState)">\(pad.lockState.uppercased())</strong> — \(e(pad.reason))</p></div>
+            """
+        }
+        let r = result
+        html += """
+        <div class="card">
+          <h3>Step 1 · Optional DNIS Daemon Toggle</h3>
+          <p>Daemon: <strong>\(daemon.enabled ? "ON" : "OFF (default)")</strong> · Reconnect state: <strong>\(e(daemon.reconnectState))</strong></p>
+          <p class="muted">\(e(confirm.message))</p>
+          <p>\(daemon.enabled ? "<a href='elysium://dnis?daemon=off'>Turn DNIS daemon OFF</a>" : "<a href='elysium://dnis?daemon=on'>Turn DNIS daemon ON</a>")
+             \(daemon.enabled ? " · <a href='elysium://dnis?reconnect=peers'>Resume (peers online)</a> · <a href='elysium://dnis?reconnect=solo'>Resume (solo)</a> · <a href='elysium://dnis?offline=1'>Simulate idle/offline</a>" : "")</p>
+        """
+        if let a = daemon.lastAudit, daemon.enabled {
+            html += "<pre>state history: \(e(a.stateHistory.joined(separator: " → ")))\nsockets opened before local validation: \(a.socketsOpenedBeforeValidation)\nclearnet probes: \(a.clearnetProbesAttempted) · clearnet fallback: \(a.clearnetFallbackUsed)\nfresh ephemeral garlic hops: \(a.freshHopIds.count)\nbackoff: \(a.backoffMs) ms\n\(e(a.reason))</pre>"
+        }
+        html += "</div>"
+
+        html += """
+        <div class="card">
+          <h3>Step 2 &amp; 3 · Network-Wide Token + Cryptographic DNIS Name</h3>
+          <form action="elysium://dnis" method="get">
+            <input type="hidden" name="register" value="1">
+            <input name="label" placeholder="Choose a label, e.g. johnsmith" maxlength="32" style="padding:8px;min-width:220px">
+            <button type="submit" style="padding:8px 14px">Issue token &amp; register name</button>
+          </form>
+          <p class="muted">The full address <code>&lt;label&gt;.&lt;14-char-Base58-ID&gt;</code> is cryptographically bound to your PCHMessageStart, PoW and IC_container, so it is self-unique without any registry lookup.</p>
+        """
+        if let err = error { html += "<p style='color:#e5534b'>\(e(err))</p>" }
+        if let r {
+            html += """
+            <p><strong>Step 2 · Browser Handshake Certificate (network-wide token):</strong> <code>\(e(r.networkToken.certificate.bhcId))</code> · self-signature \(DnisIdentity.verifyBrowserHandshake(r.networkToken.certificate).valid ? "✅ verified" : "❌ invalid")</p>
+            <p style="word-break:break-all"><strong>Step 3 · Distributed address:</strong> <code>\(e(r.distributedId))</code><br>IC_container (512-bit): <code>\(e(r.icFingerprintHex))</code><br>PCH_NAME: <code>\(e(r.pchNameHex))</code><br>DUAL_BIND: <code>\(e(r.dualBindHex))</code><br>PoW nonce: \(r.ceremony.powNonce) (\(r.ceremony.powDifficultyBits)-bit) · ceremony binding \(DnisIdentity.verifyCeremonyBinding(r.ceremony) ? "✅" : "❌")<br>Central registry queried: no · Persistent nodes required: no</p>
+            """
+        }
+        html += "</div>"
+
+        if let r {
+            let d = r.importDescriptor
+            html += """
+            <div class="card">
+              <h3>Step 4 · Signed Import of elysiumx2-dnis-container</h3>
+              <p>Repository: <a href="\(d.repositoryUrl)">\(d.repository)</a> (branch <code>\(d.branch)</code>)</p>
+              <p style="word-break:break-all">Descriptor digest: <code>\(d.descriptorDigestHex)</code><br>Signature: \(DnisOnboarding.verifyImportDescriptor(d, bhc: r.networkToken.certificate) ? "✅ hybrid-signed by your network-wide token" : "❌")<br>Bound to: <code>\(e(d.distributedId))</code></p>
+            </div>
+            """
+            let c = r.sshCredentials
+            html += """
+            <div class="card">
+              <h3>Step 5 · Complete BusyBox localhost SSH Credential Pack</h3>
+              <p>Tier:
+            """
+            for t in DnisOnboarding.tierSizes {
+                html += " <a href='elysium://dnis?tier=\(t)'>\(t == c.nameCard.tierMb ? "<strong>[\(t) MB]</strong>" : "\(t) MB")</a>"
+            }
+            html += """
+              </p>
+              <p>Pinned BusyBox host key: <code>\(e(c.pinnedHostKeyFingerprint))</code><br>Endpoint: <code>\(e(c.nameCard.localhostEndpoint))</code> (key-only, password authentication disabled)</p>
+              <p><strong>Container Name Card</strong></p>
+              <pre>container: \(e(c.nameCard.containerHandle))\ndistributed ID: \(e(c.nameCard.distributedId))\nIC short fingerprint: \(e(c.nameCard.icShortFingerprint))\nlocalhost endpoint: \(e(c.nameCard.localhostEndpoint))\nssh: \(e(c.nameCard.sshCommand))\ntier: \(c.nameCard.tierMb) MB · flavor: \(e(c.nameCard.flavor))</pre>
+              <p><strong>SSH config</strong></p><pre>\(e(c.sshConfigSnippet))</pre>
+              <p><strong>Client public key</strong></p><pre>\(e(c.clientPublicKeyPem))</pre>
+              <p><strong>Client private key (keep local)</strong></p><pre>\(e(c.clientPrivateKeyPem))</pre>
+            </div>
+            <div class="card">
+              <h3>Step 6 · Install Your Linux Flavor Inside BusyBox SSH</h3>
+              <p>
+            """
+            for f in DnisOnboarding.flavorAliases {
+                html += " <a href='elysium://dnis?flavor=\(f)'>\(f == r.flavorAlias ? "<strong>[\(f)]</strong>" : f)</a>"
+            }
+            html += """
+              </p>
+              <p>Copy and paste inside the BusyBox SSH shell:</p>
+              <pre>\(e(r.installCommand))</pre>
+            </div>
+            """
+        }
+        return html
+    }
+
+    /// Handle elysium://dnis query actions from the GUI.
+    func handle(url: String) {
+        guard let items = URLComponents(string: url)?.queryItems else { return }
+        func v(_ n: String) -> String? { items.first(where: { $0.name == n })?.value }
+        if let d = v("daemon") { DnisDaemonController.shared.setEnabled(d == "on") }
+        if v("offline") == "1" { DnisDaemonController.shared.goOffline() }
+        if let rc = v("reconnect") { DnisDaemonController.shared.resume(onlinePeerCount: rc == "peers" ? 3 : 0) }
+        if let f = v("flavor") { selectFlavor(f.lowercased()) }
+        if let t = v("tier"), let n = Int(t) { selectTier(n) }
+        if v("register") == "1", let label = v("label"), !label.isEmpty { register(label: label) }
+        if let cert = v("cert"), let decoded = cert.removingPercentEncoding { DnisCertificateStore.shared.importCertificate(jsonText: decoded) }
+    }
+}
+
+/// DNIS page rendering for a navigated distributed address (fail-closed when the daemon is off/offline).
+enum DnisSiteRenderer {
+    static func statusHtml(address: String) -> (title: String, body: String) {
+        let e = DnisOnboardingSession.escapeHtml
+        guard let parsed = DnisAddress.parse(address) else {
+            return ("DNIS", "<div class='card'><p>Invalid distributed address.</p></div>")
+        }
+        let daemon = DnisDaemonController.shared
+        let pad = DnisPadlock.evaluate(address: address)
+        let reachable = daemon.enabled && (daemon.reconnectState == "ONLINE" || daemon.reconnectState == "SOLO_LOCAL")
+        let relay = parsed.scheme == "gopher" ? "DNIS ZK relay (gopher)" : (parsed.scheme == "elysium-irc" ? "DNIS ZK relay (elysium-irc)" : "DNIS ZK relay")
+        var body = """
+        <div class="card">
+          <div class="badge">\(e(relay))</div>
+          <h3>\(e(parsed.scheme))://\(e(parsed.canonical))\(e(parsed.pathAndRest))</h3>
+          <p>Distributed address: <code>\(e(parsed.label))</code> · <code>\(e(parsed.nodeIdB58))</code></p>
+          <p>ZK-TLS padlock: <strong>\(e((pad?.lockState ?? "amber").uppercased()))</strong> — \(e(pad?.reason ?? ""))</p>
+        """
+        if reachable {
+            body += "<p>DNIS daemon state: <strong>\(e(daemon.reconnectState))</strong>.</p>"
+        } else {
+            body += "<p style='color:#e5534b'><strong>Offline (fail-closed).</strong> \(daemon.enabled ? "The DNIS daemon is offline or idle." : "The optional DNIS daemon is off.") No clearnet DNS or IP fallback is attempted, so this device's IP address is never exposed. <a href='elysium://dnis'>Open DNIS onboarding</a>.</p>"
+        }
+        body += "</div>"
+        return ("DNIS · \(parsed.canonical)", body)
+    }
+}
