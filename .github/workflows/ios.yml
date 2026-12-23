@@ -1,0 +1,79 @@
+name: ios
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  archive:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: xcodebuild -project apps/ios/ElysiumX2.xcodeproj -scheme ElysiumX2 -destination "generic/platform=iOS Simulator" -configuration Debug build CODE_SIGNING_ALLOWED=NO
+      - name: Build Release for iOS device (unsigned)
+        run: |
+          # Hosted runners have no Apple signing identity, ad-hoc signing ("-") is
+          # rejected by the iOS 26 SDK, and `xcodebuild archive CODE_SIGNING_ALLOWED=NO`
+          # fails with "Archive Missing Bundle Identifier". Build the Release device
+          # app unsigned, then assemble the .xcarchive from it below.
+          xcodebuild -project apps/ios/ElysiumX2.xcodeproj -scheme ElysiumX2 -configuration Release \
+            -destination "generic/platform=iOS" -derivedDataPath "$RUNNER_TEMP/dd" build \
+            CODE_SIGNING_ALLOWED=NO PRODUCT_BUNDLE_IDENTIFIER=com.elysiumx2.browser
+      - name: Assemble unsigned xcarchive
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/dd/Build/Products/Release-iphoneos/ElysiumX2.app"
+          ARCHIVE="$RUNNER_TEMP/ElysiumX2.xcarchive"
+          test -d "$APP"
+          rm -rf "$ARCHIVE"
+          mkdir -p "$ARCHIVE/Products/Applications" "$ARCHIVE/dSYMs"
+          cp -R "$APP" "$ARCHIVE/Products/Applications/"
+          if [ -d "$RUNNER_TEMP/dd/Build/Products/Release-iphoneos/ElysiumX2.app.dSYM" ]; then
+            cp -R "$RUNNER_TEMP/dd/Build/Products/Release-iphoneos/ElysiumX2.app.dSYM" "$ARCHIVE/dSYMs/"
+          fi
+          BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")
+          SHORT=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")
+          VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")
+          echo "Built bundle identifier: $BID"
+          test "$BID" = "com.elysiumx2.browser"
+          cat > "$ARCHIVE/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>ApplicationProperties</key>
+            <dict>
+              <key>ApplicationPath</key>
+              <string>Applications/ElysiumX2.app</string>
+              <key>CFBundleIdentifier</key>
+              <string>$BID</string>
+              <key>CFBundleShortVersionString</key>
+              <string>$SHORT</string>
+              <key>CFBundleVersion</key>
+              <string>$VER</string>
+            </dict>
+            <key>ArchiveVersion</key>
+            <integer>2</integer>
+            <key>CreationDate</key>
+            <date>$(date -u +%Y-%m-%dT%H:%M:%SZ)</date>
+            <key>Name</key>
+            <string>ElysiumX2</string>
+            <key>SchemeName</key>
+            <string>ElysiumX2</string>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint "$ARCHIVE/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :ApplicationProperties:CFBundleIdentifier' "$ARCHIVE/Info.plist"
+          file "$ARCHIVE/Products/Applications/ElysiumX2.app/ElysiumX2"
+      - run: |
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$RUNNER_TEMP/ElysiumX2.xcarchive/Products/Applications/ElysiumX2.app" "$RUNNER_TEMP/ipa/Payload/"
+          cd "$RUNNER_TEMP/ipa" && zip -qry ElysiumX2.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: elysiumx2-ios
+          path: |
+            ${{ runner.temp }}/ElysiumX2.xcarchive
+            ${{ runner.temp }}/ipa/ElysiumX2.ipa

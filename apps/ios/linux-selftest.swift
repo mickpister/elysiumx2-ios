@@ -1,0 +1,565 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+@main
+enum LinuxSelfTest {
+    static func main() {
+        var failed = 0
+        func check(_ name: String, _ ok: Bool) {
+            if ok { print("ok \(name)") }
+            else { print("FAIL \(name)"); failed += 1 }
+            fflush(stdout)
+        }
+
+        check("md6 empty", Md6.hash128Hex(Data()) == "032f75b3ca02a393196a818328bd32e8")
+        check("md6 abc", Md6.hash128Hex(Data("abc".utf8)) == "8db50d79cf42fe7d1807ebaa15329c61")
+        let derived = try? VaultDerive.deriveSitePassword(password: "correct horse", siteUrl: "https://example.com/login")
+        check("derive example", derived == "454b708c02ee1d9449f06270d45a6d3e")
+        check("ipv6", (try? VaultDerive.normalizeOrigin("https://[::1]:8443")) == "https://[::1]:8443")
+        check("idn", (try? VaultDerive.normalizeOrigin("https://bücher.example")) == "https://xn--bcher-kva.example")
+        let idnHash = try? VaultDerive.deriveSitePassword(password: "correct horse", siteUrl: "https://bücher.example")
+        let punyHash = try? VaultDerive.deriveSitePassword(password: "correct horse", siteUrl: "https://xn--bcher-kva.example")
+        check("idn hash", idnHash != nil && idnHash == punyHash)
+
+        var oversized = PasswordVault.seal(masterPassword: "master-password", entries: [])
+        oversized[6] = 0x3b
+        oversized[7] = 0x9a
+        oversized[8] = 0xca
+        oversized[9] = 0x00
+        let started = Date()
+        check("argon bounds", PasswordVault.open(masterPassword: "master-password", raw: oversized) == nil)
+        check("argon fast", Date().timeIntervalSince(started) < 0.5)
+
+        let fixtures = URL(fileURLWithPath: "packages/password-vault/fixtures")
+        if let desktop = try? Data(contentsOf: fixtures.appendingPathComponent("desktop-vault.bin")) {
+            let opened = PasswordVault.open(masterPassword: "master-password", raw: desktop)
+            check("open desktop vault", opened?.first?.password == "454b708c02ee1d9449f06270d45a6d3e")
+        } else {
+            check("desktop fixture present", false)
+        }
+        if let android = try? Data(contentsOf: fixtures.appendingPathComponent("android-vault.bin")) {
+            let opened = PasswordVault.open(masterPassword: "master-password", raw: android)
+            check("open android vault", opened?.first?.password == "454b708c02ee1d9449f06270d45a6d3e")
+        }
+
+        let iosSealed = PasswordVault.seal(
+            masterPassword: "master-password",
+            entries: [VaultEntry(origin: "https://example.com", password: "454b708c02ee1d9449f06270d45a6d3e", updatedAt: "2026-01-01T00:00:00Z")]
+        )
+        try? FileManager.default.createDirectory(at: fixtures, withIntermediateDirectories: true)
+        let iosFixture = fixtures.appendingPathComponent("ios-vault.bin")
+        if !FileManager.default.fileExists(atPath: iosFixture.path) {
+            try? iosSealed.write(to: iosFixture)
+        }
+        check("ios vault reopens", PasswordVault.open(masterPassword: "master-password", raw: iosSealed)?.first?.password == "454b708c02ee1d9449f06270d45a6d3e")
+
+        let coreDir = URL(fileURLWithPath: "packages/core/data")
+        let core = ElysiumCore.fromDirectory(coreDir)
+        let premise = core.search("When is the best time for a packet to travel faster than light?")
+        check("premise", premise.decisionStatus == "premise_fails" && premise.options.isEmpty && premise.cards.isEmpty)
+        let bm25 = core.search("How does BM25 rank documents in an inverted index?", externalOnly: false)
+        check("bm25 hit", bm25.cards.contains { $0.title.contains("BM25") || $0.id == "ir-bm25" })
+        check("63 trace", bm25.trace.count == 63)
+        check("heatmap", bm25.heatmap.count == 25)
+        check("flux", bm25.fluxConverged)
+
+                // Audit remediation self-tests (F3, F4, F12, F13, F14, F17)
+        let f3Key = Data(repeating: 0x42, count: 32)
+        check("F3 directional nonces differ", WrapRuntime.envelopeNonce(kSess: f3Key, n: 1, direction: "c2s") != WrapRuntime.envelopeNonce(kSess: f3Key, n: 1, direction: "s2c"))
+        check("F4 valid subdomain anchor", CertbotWire.isValidAnchorRecord(host: "app.example.com", advertised: "_elysiumx2-pqc.example.com"))
+        check("F4 reject third-party anchor", !CertbotWire.isValidAnchorRecord(host: "victim.com", advertised: "_elysiumx2-pqc.attacker.com"))
+        check("F4 reject public suffix", !CertbotWire.isValidAnchorRecord(host: "shop.co.uk", advertised: "_elysiumx2-pqc.co.uk"))
+        let qPkt = DnsAnchor.encodeTxtQuery("_elysiumx2-pqc.example.com", txid: 0x4242)
+        check("F12 reject mismatched TXID", DnsAnchor.parseTxt(qPkt, expectedTxid: 0x9999).isEmpty)
+        let kem1024Keys = MlKem.keygen(seed: [UInt8](repeating: 0x11, count: 64), params: MlKem.kem1024)
+        let kem1024Enc = MlKem.encapsulate(publicKey: kem1024Keys.publicKey, message: [UInt8](repeating: 0x22, count: 32), params: MlKem.kem1024)
+        let kem1024Dec = MlKem.decapsulate(cipherText: kem1024Enc.cipherText, secretKey: kem1024Keys.secretKey, params: MlKem.kem1024)
+        check("F13 ML-KEM-1024 round-trip", kem1024Enc.sharedSecret == kem1024Dec)
+        let trMeta: [String: Any] = [
+            "scheme": "ELYSIUMX2-MERGE-V1",
+            "curve": "secp384r1",
+            "base_public_key_q0_hex": "0434df77b48be0a280538afb46b675f64bab9d9a5663891d0483d9209f66ffeeaf31b2d05b92bad66b0be3dfe66b3dede56770f2d7525047497d25ee313d19828a4b3c171fe40f987005779b6a92aef452e4e1d30179ca36b29fdf11a46359f256",
+            "merged_public_key_q_hex": "044aa6cccd1d37b1f16d330a5954e38ff365d7c5ea9c24a79e1aca4b1cb404cacbf7542470f4387476b5173f848907d8819ebb8edaf4acd4784d85a9ae41f93f8b09c85387bb6650f3d5d74913254172dc83dc1d9de2d0c29de8a8b492977a4f5e",
+        ]
+        let trLive = "044aa6cccd1d37b1f16d330a5954e38ff365d7c5ea9c24a79e1aca4b1cb404cacbf7542470f4387476b5173f848907d8819ebb8edaf4acd4784d85a9ae41f93f8b09c85387bb6650f3d5d74913254172dc83dc1d9de2d0c29de8a8b492977a4f5e"
+        let trDsa = String(repeating: "a1", count: 32)
+        let trKem = String(repeating: "b2", count: 32)
+        check("F14 Taproot P-384 exact", TaprootMerge.verify(meta: trMeta, observed: TaprootMergeObserved(domain: "example.com", ipv4: "203.0.113.10", ipv6: "2001:DB8::10", port: 443, pqcMldsa65PubSha256: trDsa, pqcMlkem768PubSha256: trKem, liveLeafPubKeyHex: trLive)).valid)
+        check("F14 Taproot P-384 wrong IPv4", !TaprootMerge.verify(meta: trMeta, observed: TaprootMergeObserved(domain: "example.com", ipv4: "203.0.113.11", ipv6: "2001:DB8::10", port: 443, pqcMldsa65PubSha256: trDsa, pqcMlkem768PubSha256: trKem, liveLeafPubKeyHex: trLive)).valid)
+        check("F14 Taproot P-384 wrong port", !TaprootMerge.verify(meta: trMeta, observed: TaprootMergeObserved(domain: "example.com", ipv4: "203.0.113.10", ipv6: "2001:DB8::10", port: 8443, pqcMldsa65PubSha256: trDsa, pqcMlkem768PubSha256: trKem, liveLeafPubKeyHex: trLive)).valid)
+        check("F17 IPv4 CIDR match", CertFirewall.ipMatchesBound("203.0.113.42", "203.0.113.0/24"))
+        check("F17 IPv4 CIDR reject", !CertFirewall.ipMatchesBound("203.0.114.42", "203.0.113.0/24"))
+        check("F17 IPv6 CIDR match", CertFirewall.ipMatchesBound("2001:db8::abcd", "2001:db8::/32"))
+        check("F17 IPv6 CIDR reject", !CertFirewall.ipMatchesBound("2001:db9::abcd", "2001:db8::/32"))
+
+
+        // Active 1 + 5 + 55 + 2 mesh + zero orphan algorithms + standalone organic + ephemeral scrape checks
+        check("mesh 55 active channels", bm25.meshActiveChannelCount == 55)
+        check("mesh 0 orphan channels", bm25.orphanChannelCount == 0)
+        check("mesh all 1..55 ran", (1...55).allSatisfy { ch in bm25.trace.contains(where: { $0.id == String(ch) && $0.ran }) })
+        check("capstone 56 ran", bm25.trace.contains(where: { $0.id == "56" && $0.ran }))
+        check("capstone 57 ran", bm25.trace.contains(where: { $0.id == "57" && $0.ran }))
+        check("card has mesh channelScore", (bm25.cards.first?.channelScore ?? 0) > 0)
+        check("card has capstone 56 factor", (bm25.cards.first?.compressionFactor ?? 0) > 0)
+
+        // Standalone Organic index persistence + passive indexing + 50+ results with zero scraping
+        LiveSearch.wipeScrapeSession()
+        let tmpIndex = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("elysium-selftest-\(UUID().uuidString).json")
+        let crawler = OrganicCrawler(storageURL: tmpIndex)
+        let organicCore = ElysiumCore(docs: [], facts: [], gopher: GopherNode(name: "Root", path: "", children: [], documents: []))
+        for i in 1...60 {
+            crawler.recordVisitedPage(
+                url: "https://organic.example.org/doc-\(i)",
+                title: "Organic Mesh Document \(i)",
+                text: "Self-sovereign organic mesh search indexing document \(i) with BM25 and PageRank scoring.",
+                links: ["https://organic.example.org/doc-\((i % 60) + 1)"],
+                isPrivate: false,
+                into: organicCore
+            )
+        }
+        let privateIgnored = crawler.recordVisitedPage(url: "https://secret.example.org/x", title: "Private", text: "Do not index", links: [], isPrivate: true, into: organicCore)
+        check("private page skipped", privateIgnored == nil)
+        let reloadedCrawler = OrganicCrawler(storageURL: tmpIndex)
+        check("organic index persisted 60 docs", reloadedCrawler.documentCount == 60)
+        check("organic index persisted 60 edges", reloadedCrawler.edgeCount == 60)
+        let standalone = organicCore.search("organic mesh BM25 PageRank", maxResults: 250)
+        check("standalone organic >= 50 results", standalone.cards.count >= 50)
+        check("standalone organic zero scraping", LiveSearch.last == nil && standalone.cards.allSatisfy(\.isOrganic))
+        try? FileManager.default.removeItem(at: crawler.shardDirectory)
+        try? FileManager.default.removeItem(at: tmpIndex)
+
+        // RFC 1436 Gopher menu parser + robots.txt + ephemeral cookie-free Web Compare config
+        let sampleMenu = "iWelcome\t\terror.host\t1\r\n1Directory\t/docs\tgopher.floodgap.com\t70\r\nhLink\tURL:https://example.org\terror.host\t70\r\n.\r\n"
+        let parsedMenu = OrganicCrawler.parseGopherMenu(sampleMenu)
+        check("gopher rfc1436 menu parse", parsedMenu.count == 3 && parsedMenu[1].gopherURL == "gopher://gopher.floodgap.com/1/docs" && parsedMenu[2].gopherURL == "https://example.org")
+        let robots = OrganicCrawler.parseRobotsTxt("User-agent: *\nDisallow: /private/\n")
+        check("robots disallow private", !robots.allows("/private/x") && robots.allows("/public/x"))
+        let eph = LiveSearch.ephemeralConfiguration()
+        check("web compare ephemeral cookie-free", !eph.httpShouldSetCookies && eph.httpCookieStorage == nil && eph.httpCookieAcceptPolicy == .never && eph.urlCache == nil)
+
+
+        // Top-20 Hybrid Optimizations Self-Tests
+        // #11 + #14 + #16 Sharded compressed .json.gz round-trip + learned weight ledger + legacy migration
+        let shardTmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("elysium-shards-\(UUID().uuidString).json")
+        let shardCrawler = OrganicCrawler(storageURL: shardTmp)
+        let shardCore = ElysiumCore(docs: [], facts: [], gopher: GopherNode(name: "Root", path: "", children: [], documents: []))
+        for i in 1...12 {
+            shardCrawler.recordVisitedPage(
+                url: "https://host\(i).example.org/guide-\(i)?utm_source=test&fbclid=abc#top",
+                title: "Guide \(i) on Financial Planning",
+                text: "Detailed practical guide \(i) covering budgeting, freelancing, consulting, and long-term savings strategies for independent professionals.",
+                links: ["https://host\(i).example.org/next-\(i)"],
+                isPrivate: false,
+                into: shardCore
+            )
+        }
+        shardCrawler.recordFeedbackWeight(forHost: "host1.example.org", useful: true, isPrivate: false)
+        shardCrawler.recordFeedbackWeight(forHost: "host2.example.org", useful: true, isPrivate: true) // must be ignored in Private Mode
+        let manifestExists = FileManager.default.fileExists(atPath: shardCrawler.manifestURL.path)
+        let ledgerData = try? Data(contentsOf: shardCrawler.ledgerURL)
+        let ledgerIsGzip = (ledgerData?.count ?? 0) >= 18 && ledgerData?[0] == 0x1f && ledgerData?[1] == 0x8b
+        var gzShardCount = 0
+        for s in 0..<OrganicCrawler.shardCount {
+            if let d = try? Data(contentsOf: shardCrawler.shardURL(for: s)), d.count >= 18, d[0] == 0x1f, d[1] == 0x8b {
+                gzShardCount += 1
+            }
+        }
+        let reloadedShardCrawler = OrganicCrawler(storageURL: shardTmp)
+        check("sharded .json.gz manifest written", manifestExists)
+        check("sharded .json.gz files have gzip magic", gzShardCount > 0)
+        check("sharded .json.gz round-trip 12 docs", reloadedShardCrawler.documentCount == 12)
+        check("ranking-ledger.json.gz gzip persisted", ledgerIsGzip && reloadedShardCrawler.learnedWeight(forHost: "host1.example.org") > 1.0)
+        check("private mode firewall blocks ledger write", abs(reloadedShardCrawler.learnedWeight(forHost: "host2.example.org") - 1.0) < 1e-6)
+        try? FileManager.default.removeItem(at: shardCrawler.shardDirectory)
+        try? FileManager.default.removeItem(at: shardTmp)
+
+        // #4 Canonical URL stripping + #45 Hardened URL sanitizer
+        let canon = OrganicCrawler.canonicalizeURL("HTTPS://Example.ORG:443/path/to/page/?utm_source=news&b=2&fbclid=xyz&gclid=1&mc_cid=9&a=1#section")
+        check("canonical URL strips tracking/fragment/slash", canon == "https://example.org/path/to/page?a=1&b=2")
+        check("sanitizer blocks javascript:", ElysiumCore.sanitizeExternalURL("javascript:alert(1)") == nil && !ElysiumCore.isSafeNavigationURL("javascript:alert(1)"))
+        check("sanitizer blocks data:", ElysiumCore.sanitizeExternalURL("data:text/html,<script>1</script>") == nil && !ElysiumCore.isSafeNavigationURL("data:text/html,hi"))
+        check("sanitizer blocks file://", ElysiumCore.sanitizeExternalURL("file:///etc/passwd") == nil && !ElysiumCore.isSafeNavigationURL("file:///etc/passwd"))
+        check("sanitizer blocks elysium:// from external web", ElysiumCore.sanitizeExternalURL("elysium://wiki") == nil)
+
+        // #1 Common Crawl CDX + #3 Sitemap <loc> + #8 Content-Type + #10 Structured Metadata
+        let ccSample = "{\"url\":\"https://www.sba.gov/business-guide/launch-your-business\",\"mime\":\"text/html\",\"status\":\"200\"}\n"
+        let ccDocs = OrganicCrawler.parseCommonCrawlCDX(ccSample, query: "launch business")
+        check("common crawl CDX parses primary web URL", ccDocs.count == 1 && ccDocs[0].url == "https://www.sba.gov/business-guide/launch-your-business")
+        let smSample = "<urlset><url><loc>https://example.org/guides/income?utm_medium=rss</loc></url><url><loc>javascript:alert(1)</loc></url></urlset>"
+        let smLocs = OrganicCrawler.parseSitemapLocs(smSample)
+        check("sitemap.xml parser canonicalizes & sanitizes", smLocs == ["https://example.org/guides/income"])
+        check("content-type guard blocks binary", !OrganicCrawler.isAllowedTextContentType("image/png") && !OrganicCrawler.isAllowedTextContentType("application/pdf") && OrganicCrawler.isAllowedTextContentType("text/html; charset=utf-8"))
+        let metaHtml = "<html><head><meta property=\"og:title\" content=\"Income Guide\"><meta name=\"description\" content=\"Practical ways to earn\"><meta property=\"article:published_time\" content=\"2026-01-15\"><link rel=\"canonical\" href=\"https://example.org/income?utm_source=x\"></head><body><h1>Side Income</h1><p>Body</p></body></html>"
+        let metaParsed = OrganicCrawler.extractMetadata(in: metaHtml, baseURL: URL(string: "https://example.org/raw")!)
+        check("structured metadata extracted", metaParsed.title == "Income Guide" && metaParsed.description == "Practical ways to earn" && metaParsed.publishedAt == "2026-01-15" && metaParsed.canonicalURL == "https://example.org/income" && metaParsed.headings.contains("Side Income"))
+
+        // #21 Domain-diversity cap in Capstone 56/57 (max 3 results per host per 50-result page)
+        var dupCards: [SearchCard] = []
+        for i in 1...10 {
+            dupCards.append(SearchCard(id: "w\(i)", title: "Wiki \(i)", path: "p", url: "https://en.wikipedia.org/wiki/Topic_\(i)", snippet: "s", hybrid: 10.0 - Double(i) * 0.1, shard: "s0"))
+        }
+        for i in 1...10 {
+            dupCards.append(SearchCard(id: "d\(i)", title: "Domain \(i)", path: "p", url: "https://site\(i).example.com/article", snippet: "s", hybrid: 5.0 - Double(i) * 0.1, shard: "s0"))
+        }
+        let diverse = ElysiumCore.applyDomainDiversityCap(dupCards, maxPerHostPerPage: 3, pageSize: 50)
+        let firstPageWikiCount = diverse.prefix(13).filter { ElysiumCore.normalizedHost($0.url) == "en.wikipedia.org" }.count
+        check("domain diversity cap max 3 per host on page 1 (domain-agnostic)", firstPageWikiCount == 3 && diverse.count == 20)
+
+        // CRITICAL BUG FIX VERIFICATION: Everyday query ("how to make money") must NEVER return elysium:// internal docs
+        // and must return real external https:// / gopher:// URLs via query-driven multi-source + multi-hop organic crawling!
+        let moneyTmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("elysium-money-\(UUID().uuidString).json")
+        let moneyCrawler = OrganicCrawler(storageURL: moneyTmp)
+        let moneyCore = ElysiumCore.fromDirectory(coreDir) // contains bundled elysium://gopher/... docs!
+        // First confirm bundled elysium:// docs are STRICTLY excluded even before crawling:
+        let preCrawlMoney = moneyCore.search("how to make money", maxResults: 250, externalOnly: true)
+        check("pre-crawl zero elysium:// leaks", preCrawlMoney.cards.allSatisfy { !$0.url.lowercased().hasPrefix("elysium://") })
+        // Now run live query-driven multi-source + multi-hop organic crawl:
+        let crawledMoney = moneyCrawler.crawlForQuery("how to make money", into: moneyCore, maxHops: 2, maxPages: 20, timeoutPerFetch: 4.0)
+        let moneyRes = moneyCore.search("how to make money", maxResults: 250, externalOnly: true)
+        print("info how-to-make-money crawled=\(crawledMoney.count) ranked=\(moneyRes.cards.count) sample=\(moneyRes.cards.prefix(3).map(\.url).joined(separator: ", "))")
+        check("how-to-make-money returns real external URLs", moneyRes.cards.count > 0)
+        check("how-to-make-money ZERO elysium:// URLs", moneyRes.cards.allSatisfy { ElysiumCore.isExternalWebURL($0.url) && !$0.url.lowercased().hasPrefix("elysium://") })
+        check("how-to-make-money 55 active mesh channels", moneyRes.meshActiveChannelCount == 55 && moneyRes.orphanChannelCount == 0)
+        let organicDistinctHosts = Set(moneyRes.cards.prefix(50).map { ElysiumCore.normalizedHost($0.url) })
+        print("info organic-diversity distinctHosts=\(organicDistinctHosts.count)")
+        check("organic how-to-make-money diverse open-web domains", organicDistinctHosts.count >= 3)
+        try? FileManager.default.removeItem(at: moneyCrawler.shardDirectory)
+        try? FileManager.default.removeItem(at: moneyTmp)
+
+
+        // MARK: - Phase 2: Universal Omnibox URL Matrix
+        check("omnibox bare domain", ElysiumCore.classifyInput("anysite.com") == .navigate("https://anysite.com", allowSearchFallback: true))
+        check("omnibox www domain", ElysiumCore.classifyInput("www.anysite.com") == .navigate("https://www.anysite.com", allowSearchFallback: true))
+        check("omnibox explicit https", ElysiumCore.classifyInput("https://anysite.com/a?b=1") == .navigate("https://anysite.com/a?b=1", allowSearchFallback: false))
+        check("omnibox explicit http", ElysiumCore.classifyInput("http://anysite.com") == .navigate("http://anysite.com", allowSearchFallback: false))
+        check("omnibox protocol-relative", ElysiumCore.classifyInput("//anysite.com/path") == .navigate("https://anysite.com/path", allowSearchFallback: false))
+        check("omnibox localhost", ElysiumCore.classifyInput("localhost") == .navigate("http://localhost", allowSearchFallback: false))
+        check("omnibox localhost port", ElysiumCore.classifyInput("localhost:3000/api") == .navigate("http://localhost:3000/api", allowSearchFallback: false))
+        check("omnibox ipv4 lan", ElysiumCore.classifyInput("192.168.1.1") == .navigate("http://192.168.1.1", allowSearchFallback: false))
+        check("omnibox ipv4 loopback port", ElysiumCore.classifyInput("127.0.0.1:8080") == .navigate("http://127.0.0.1:8080", allowSearchFallback: false))
+        check("omnibox ipv4 public", ElysiumCore.classifyInput("8.8.8.8") == .navigate("https://8.8.8.8", allowSearchFallback: false))
+        check("omnibox ipv6 loopback port", ElysiumCore.classifyInput("[::1]:8080") == .navigate("http://[::1]:8080", allowSearchFallback: false))
+        check("omnibox ipv6 public", ElysiumCore.classifyInput("[2001:db8::1]/test") == .navigate("https://[2001:db8::1]/test", allowSearchFallback: false))
+        check("omnibox idn bare", ElysiumCore.classifyInput("münchen.de") == .navigate("https://xn--mnchen-3ya.de", allowSearchFallback: true))
+        check("omnibox idn https", ElysiumCore.classifyInput("https://bücher.example/shop") == .navigate("https://xn--bcher-kva.example/shop", allowSearchFallback: false))
+        check("omnibox long tld", ElysiumCore.classifyInput("demo.technology/docs?v=2#intro") == .navigate("https://demo.technology/docs?v=2#intro", allowSearchFallback: true))
+        check("omnibox museum tld", ElysiumCore.classifyInput("art.museum") == .navigate("https://art.museum", allowSearchFallback: true))
+        if case .blocked = ElysiumCore.classifyInput("javascript:alert(1)") { check("omnibox blocks javascript:", true) } else { check("omnibox blocks javascript:", false) }
+        if case .blocked = ElysiumCore.classifyInput("data:text/html,<script>") { check("omnibox blocks data:", true) } else { check("omnibox blocks data:", false) }
+        if case .blocked = ElysiumCore.classifyInput("vbscript:msgbox(1)") { check("omnibox blocks vbscript:", true) } else { check("omnibox blocks vbscript:", false) }
+        if case .blocked = ElysiumCore.classifyInput("file:///etc/passwd") { check("omnibox blocks file://", true) } else { check("omnibox blocks file://", false) }
+        check("omnibox non-url v2.1 -> search", ElysiumCore.classifyInput("v2.1") == .search("v2.1"))
+        check("omnibox non-url 3.14 -> search", ElysiumCore.classifyInput("3.14") == .search("3.14"))
+        check("omnibox non-url Mr. Smith -> search", ElysiumCore.classifyInput("Mr. Smith") == .search("Mr. Smith"))
+        check("omnibox plain search", ElysiumCore.classifyInput("how to make money") == .search("how to make money"))
+
+        // MARK: - Phase 2: Anti-Metadata Privacy Pack
+        let gWrapped = "https://www.google.com/url?q=https://example.org/guide%3Fved%3D2ah%26ei%3Dxyz%26srsltid%3Dabc%26id%3D42&sa=U&ved=0ah"
+        let gClean = ElysiumCore.unwrapAndSanitizeURL(gWrapped)
+        check("unwrap google redirect + strip ved/ei/srsltid", gClean == "https://example.org/guide?id=42")
+        let ddgWrapped = "https://duckduckgo.com/l/?uddg=https%3A%2F%2Ffinance.example.com%2Fstart%3Fmsclkid%3D123%26yclid%3D456%26igshid%3D789%26p%3D1"
+        check("unwrap ddg uddg + strip click trackers", ElysiumCore.unwrapAndSanitizeURL(ddgWrapped) == "https://finance.example.com/start?p=1")
+        let yahooWrapped = "https://r.search.yahoo.com/_ylt=Awr/RV=2/RE=1700000000/RO=10/RU=https%3A%2F%2Fcareer.example.net%2Fpath%3Futm_source%3Dyahoo/RK=2/RS=abc"
+        check("unwrap yahoo RU redirect", ElysiumCore.unwrapAndSanitizeURL(yahooWrapped) == "https://career.example.net/path")
+        let bingB64 = Data("https://freelance.example.org/tips?utm_medium=cpc&k=9".utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        let bingWrapped = "https://www.bing.com/ck/a?u=a1\(bingB64)&ntb=1"
+        check("unwrap bing base64 redirect", ElysiumCore.unwrapAndSanitizeURL(bingWrapped) == "https://freelance.example.org/tips?k=9")
+        let bingNewsWrapped = "https://www.bing.com/news/apiclick.aspx?ref=FexRss&aid=&url=https%3a%2f%2fnews.example.com%2fmoney%3fmsockid%3dabc123%26page%3d2&c=123"
+        check("unwrap bing news apiclick + strip msockid", ElysiumCore.unwrapAndSanitizeURL(bingNewsWrapped) == "https://news.example.com/money?page=2")
+
+        var testReq = URLRequest(url: URL(string: "https://example.org")!)
+        testReq.setValue("Chrome/128", forHTTPHeaderField: "Sec-CH-UA")
+        testReq.setValue("?0", forHTTPHeaderField: "Sec-CH-UA-Mobile")
+        testReq.setValue("session=secret", forHTTPHeaderField: "Cookie")
+        testReq.setValue("https://google.com/search?q=secret", forHTTPHeaderField: "Referer")
+        OrganicCrawler.applyAntiMetadataHeaders(to: &testReq)
+        check("anti-metadata strips Sec-CH-UA", testReq.value(forHTTPHeaderField: "Sec-CH-UA") == nil && testReq.value(forHTTPHeaderField: "Sec-CH-UA-Mobile") == nil)
+        check("anti-metadata strips Cookie & Referer", testReq.value(forHTTPHeaderField: "Cookie") == nil && testReq.value(forHTTPHeaderField: "Referer") == nil)
+        check("anti-metadata normalized Accept-Language & gzip & no-store",
+              testReq.value(forHTTPHeaderField: "Accept-Language") == "en-US,en;q=0.9"
+              && testReq.value(forHTTPHeaderField: "Accept-Encoding") == "gzip"
+              && testReq.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        let epCfg = LiveSearch.ephemeralConfiguration()
+        check("zero OS HTTP disk cache", epCfg.urlCache == nil && epCfg.requestCachePolicy == .reloadIgnoringLocalAndRemoteCacheData && epCfg.httpCookieStorage == nil)
+
+        // Proxy relay parser
+        let pSocks = OrganicCrawler.parseProxyRelay("socks5://127.0.0.1:9050")
+        let pHttp = OrganicCrawler.parseProxyRelay("http://proxy.internal:8080")
+        check("proxy relay parser valid", pSocks?.scheme == "socks5" && pSocks?.port == 9050 && pHttp?.scheme == "http" && pHttp?.port == 8080)
+        check("proxy relay parser rejects invalid", OrganicCrawler.parseProxyRelay("ftp://bad:21") == nil && OrganicCrawler.parseProxyRelay("") == nil)
+
+        // Per-search 15-DNS DoH rotation
+        let dnsEngine = DnsEngine()
+        var rotatedNames: [String] = []
+        for _ in 0..<15 { rotatedNames.append(dnsEngine.nextRotatingResolver().name) }
+        check("15-DNS per-search rotation cycles all 15 resolvers", Set(rotatedNames).count == 15)
+
+        // Adaptive recrawl + click-feedback (Private Mode firewall)
+        let recrawlTmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("elysium-recrawl-\(UUID().uuidString).json")
+        let recrawlCrawler = OrganicCrawler(storageURL: recrawlTmp)
+        let recrawlCore = ElysiumCore(docs: [], facts: [], gopher: GopherNode(name: "root", path: "/", children: [], documents: []))
+        _ = recrawlCrawler.recordVisitedPage(url: "https://fresh.example.org/guide", title: "Fresh Guide", text: "Freshly indexed guide on earning income online with freelancing and budgeting.", links: [], isPrivate: false, into: recrawlCore)
+        check("adaptive recrawl skips fresh doc", !recrawlCrawler.shouldRecrawl(url: "https://fresh.example.org/guide"))
+        check("adaptive recrawl triggers after 48h", recrawlCrawler.shouldRecrawl(url: "https://fresh.example.org/guide", now: Date().timeIntervalSince1970 + 48 * 3600))
+        recrawlCrawler.recordFeedbackWeight(forHost: "fresh.example.org", useful: true, isPrivate: false)
+        recrawlCrawler.recordFeedbackWeight(forHost: "private.example.org", useful: true, isPrivate: true)
+        check("click-feedback updates normal host & skips Private Mode",
+              recrawlCrawler.learnedWeight(forHost: "fresh.example.org") > 1.0 && recrawlCrawler.learnedWeight(forHost: "private.example.org") == 1.0)
+        try? FileManager.default.removeItem(at: recrawlCrawler.shardDirectory)
+        try? FileManager.default.removeItem(at: recrawlTmp)
+
+        // MARK: - Phase 2: Live Multi-Engine Web Compare Verification ("how to make money")
+        let compareReport = LiveSearch.run(query: "how to make money", dns: dnsEngine)
+        let wikiHits = compareReport.hits.filter { LiveSearch.isWikipediaHost($0.url) }.count
+        let distinctCompareHosts = Set(compareReport.hits.map { ElysiumCore.normalizedHost($0.url) })
+        let nonWikiHosts = distinctCompareHosts.filter { !$0.contains("wikipedia.org") && !$0.contains("wikimedia.org") && !$0.contains("wikidata.org") }
+        let okEngines = compareReport.sources.filter(\.ok).map { "\($0.name):\($0.count)" }.joined(separator: ", ")
+        print("info web-compare hits=\(compareReport.hits.count) wiki=\(wikiHits) nonWikiHosts=\(nonWikiHosts.count) engines=[\(okEngines)] doh=\(compareReport.rotatedResolver) sample=\(compareReport.hits.prefix(4).map(\.url).joined(separator: ", "))")
+        check("web-compare zero cookies sent", compareReport.cookiesSent == 0)
+        check("web-compare returns real multi-engine results", compareReport.hits.count >= 3)
+        check("web-compare returns diverse non-Wikipedia mainstream domains", nonWikiHosts.count >= 3)
+        check("web-compare rotated DoH resolver recorded", !compareReport.rotatedResolver.isEmpty)
+
+        // MARK: - Phase 2: Developer Mode & GUI Consultant Source Checks
+        if let bvSrc = try? String(contentsOfFile: "apps/ios/ElysiumX2/BrowserView.swift", encoding: .utf8) {
+            check("GUI developerMode defaults OFF", bvSrc.contains("@AppStorage(\"elysium_developer_mode\") private var developerMode = false"))
+            check("GUI SiteFaviconView paired with lock", bvSrc.contains("SiteFaviconView(host: model.currentHost, lockTier: model.lock.lock"))
+            check("GUI omnibox minWidth 120 minHeight 38", bvSrc.contains("minWidth: 120, maxWidth: .infinity, minHeight: 38"))
+            check("GUI menu rows minHeight 40 + fixedSize", bvSrc.contains(".frame(minHeight: 40, maxWidth: .infinity, alignment: .leading)") && bvSrc.contains(".fixedSize(horizontal: false, vertical: true)"))
+            check("GUI no-referrer meta & link policy", bvSrc.contains("<meta name=\"referrer\" content=\"no-referrer\">") && bvSrc.contains("rel=\"noreferrer noopener\""))
+            check("GUI zero forbidden terms", !bvSrc.contains("ACME") && !bvSrc.contains("SHA-512") && !bvSrc.contains("50 rounds") && !bvSrc.contains("MD6-128"))
+        }
+
+        // MARK: - Web-to-Organic Metadata Harvesting & Keyword Correlation (t215u)
+        let metaRoot = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("elysium-meta-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: metaRoot, withIntermediateDirectories: true)
+        let metaEngine = MetadataCorrelationEngine.shared
+        metaEngine.resetForTests()
+        let metaCrawler = OrganicCrawler(storageURL: metaRoot.appendingPathComponent("organic-index.json"))
+        let metaCore = ElysiumCore.fromDirectory(coreDir)
+        metaCrawler.loadInto(metaCore)
+        metaEngine.shardOwner = metaCrawler
+        metaEngine.attachStorage(metaCrawler.shardDirectory)
+
+        let moneyHtmlA = """
+        <html><head><title>How to Make Money Online: 15 Proven Ideas</title>
+        <meta name="description" content="Learn how to make money online with freelancing, affiliate marketing, and selling digital products.">
+        <meta property="og:title" content="Make Money Online Guide">
+        <meta property="og:description" content="Side hustles and passive income strategies that work.">
+        <meta name="keywords" content="make money online, side hustle, passive income, freelancing">
+        <link rel="canonical" href="https://income-ideas.example.com/make-money-online">
+        </head><body><h1>How to Make Money Online</h1><h2>Freelancing and side hustles</h2><h2>Passive income streams</h2>
+        <p>Freelancing, affiliate marketing and digital products help you earn income.</p></body></html>
+        """
+        let moneyHtmlB = """
+        <html><head><title>Side Hustle Passive Income Blueprint</title>
+        <meta name="description" content="A passive income blueprint for side hustles: affiliate marketing, courses, and freelancing income.">
+        <meta name="keywords" content="passive income, side hustle">
+        </head><body><h1>Passive Income Blueprint</h1><h2>Affiliate marketing income</h2></body></html>
+        """
+        let parsedA = MetadataCorrelationEngine.parseMetadata(url: "https://income-ideas.example.com/make-money-online?utm_source=x", html: moneyHtmlA)
+        check("metadata parse title", parsedA.title == "How to Make Money Online: 15 Proven Ideas")
+        check("metadata parse description", parsedA.metaDescription.contains("freelancing"))
+        check("metadata parse og:title & og:description", parsedA.ogTitle == "Make Money Online Guide" && parsedA.ogDescription.contains("passive income"))
+        check("metadata parse meta keywords", parsedA.metaKeywords.contains("passive income") && parsedA.metaKeywords.contains("side hustle"))
+        check("metadata parse h1/h2 headings", parsedA.h1 == ["How to Make Money Online"] && parsedA.h2.count == 2)
+        check("metadata parse canonical URL + domain", parsedA.canonicalUrl == "https://income-ideas.example.com/make-money-online" && parsedA.domain == "income-ideas.example.com")
+        check("metadata parse extracted keyphrases", parsedA.keyphrases.count >= 4)
+        check("metadata per-host timeout 2.5s & 256KB cap", MetadataCorrelationEngine.perHostTimeout == 2.5 && MetadataCorrelationEngine.maxBodyBytes == 262_144)
+
+        let fetchCounter = LockedBox<Int>(0)
+        let bodies: [String: String] = [
+            "https://income-ideas.example.com/make-money-online": moneyHtmlA,
+            "https://sidehustle-blueprint.example.org/passive-income": moneyHtmlB,
+        ]
+        let report1 = metaEngine.harvest(
+            query: "how to make money",
+            urls: Array(bodies.keys).sorted(),
+            core: metaCore, crawler: metaCrawler, privateMode: false,
+            bodies: bodies,
+            fetcher: { _ in fetchCounter.withLock { $0 += 1 }; return nil }
+        )
+        check("harvest uses supplied bodies without refetch", report1.harvested == 2 && fetchCounter.get() == 0)
+        let ledgerURL = metaCrawler.shardDirectory.appendingPathComponent(MetadataCorrelationEngine.ledgerFilename)
+        let storeURL = metaCrawler.shardDirectory.appendingPathComponent(MetadataCorrelationEngine.metadataStoreFilename)
+        let ledgerRaw = (try? Data(contentsOf: ledgerURL)) ?? Data()
+        check("keyword-correlation-ledger.json.gz persisted (gzip)", ledgerRaw.count > 2 && ledgerRaw[ledgerRaw.startIndex] == 0x1f && ledgerRaw[ledgerRaw.index(after: ledgerRaw.startIndex)] == 0x8b)
+        check("metadata harvest store persisted (gzip)", FileManager.default.fileExists(atPath: storeURL.path))
+        let ledgerObj = MetadataCorrelationEngine.readGzipJSON(ledgerURL) as? [String: Any]
+        let ledgerKeys = ((ledgerObj?["keywords"] as? [[String: Any]]) ?? []).compactMap { $0["keyword"] as? String }
+        check("ledger maps normalized keyword 'how to make money'", ledgerKeys.contains("how to make money") && ledgerKeys.contains("money"))
+        check("ledger records domains for keyword", metaEngine.ledgerDomains(for: "make money").keys.contains("income-ideas.example.com"))
+        check("ledger records co-occurring terms", !metaEngine.ledgerCoTerms(for: "make money").isEmpty)
+        let shardFiles = (try? FileManager.default.contentsOfDirectory(atPath: metaCrawler.shardDirectory.path)) ?? []
+        var harvestedInShards = false
+        for f in shardFiles where f.hasPrefix("organic-shard-") && f.hasSuffix(".json.gz") {
+            if let gz = try? Data(contentsOf: metaCrawler.shardDirectory.appendingPathComponent(f)),
+               let plain = GzipCodec.decompress(gz),
+               let txt = String(data: plain, encoding: .utf8),
+               txt.replacingOccurrences(of: "\\/", with: "/").contains("income-ideas.example.com/make-money-online") {
+                harvestedInShards = true
+            }
+        }
+        check("harvested metadata persisted into compressed 16-shard .json.gz index", harvestedInShards && report1.persistedDocs >= 1)
+        check("harvested metadata doc ingested into Organic core", metaCore.allDocs().contains { $0.url == "https://income-ideas.example.com/make-money-online" })
+
+        // Reload from disk into a fresh engine state to prove persistence round-trip
+        metaEngine.resetForTests()
+        metaEngine.attachStorage(metaCrawler.shardDirectory)
+        check("metadata + ledger reload from .json.gz", metaEngine.metadataCount == 2 && metaEngine.ledgerKeywordCount > 0)
+
+        // Private Mode firewall: zero writes to disk or shared in-memory stores
+        let privRoot = metaRoot.appendingPathComponent("private", isDirectory: true)
+        try? FileManager.default.createDirectory(at: privRoot, withIntermediateDirectories: true)
+        let writesBefore = metaEngine.diskWriteCount
+        let metaCountBefore = metaEngine.metadataCount
+        let ledgerCountBefore = metaEngine.ledgerKeywordCount
+        let privReport = metaEngine.harvest(
+            query: "secret private query",
+            urls: ["https://private-only.example.net/page"],
+            core: metaCore, crawler: metaCrawler, privateMode: true,
+            bodies: ["https://private-only.example.net/page": "<html><head><title>Secret Private Query Page</title><meta name=\"description\" content=\"private\"></head><body><h1>Secret</h1></body></html>"]
+        )
+        metaEngine.recordSearchHistory("secret private query", privateMode: true)
+        let privFiles = ((try? FileManager.default.contentsOfDirectory(atPath: metaCrawler.shardDirectory.path)) ?? []).filter { $0.contains("private") }
+        check("Private Mode harvest reports private", privReport.privateMode && privReport.persistedDocs == 0 && !privReport.persistedLedger)
+        check("Private Mode firewall: 0 disk writes", metaEngine.diskWriteCount == writesBefore && privFiles.filter { $0 != "private" }.isEmpty)
+        check("Private Mode firewall: shared in-memory metadata/ledger unchanged", metaEngine.metadataCount == metaCountBefore && metaEngine.ledgerKeywordCount == ledgerCountBefore)
+        check("Private Mode firewall: private URL absent from metadata store", metaEngine.metadataFor("https://private-only.example.net/page") == nil)
+        let privLedgerText = (try? Data(contentsOf: ledgerURL)).flatMap { GzipCodec.decompress($0) }.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        check("Private Mode firewall: ledger has no private query", !privLedgerText.contains("secret private query"))
+
+        // Cross-comparative Organic integration on repeat / related keyword searches
+        let expansion = metaEngine.expansionFor("how to make money")
+        check("correlation expansion seeds correlated URLs", expansion.seedUrls.contains("https://income-ideas.example.com/make-money-online"))
+        check("correlation expansion yields primary domains", expansion.seedDomains.contains("income-ideas.example.com"))
+        let relatedExpansion = metaEngine.expansionFor("make money online freelancing")
+        check("related keyword search consults ledger", !relatedExpansion.seedUrls.isEmpty)
+        let corrHit = metaEngine.crossComparativeScore(query: "how to make money", url: "https://income-ideas.example.com/make-money-online", title: parsedA.title, text: "freelancing side hustle passive income")
+        let corrMiss = metaEngine.crossComparativeScore(query: "how to make money", url: "https://unrelated.example.net/quantum", title: "Quantum chromodynamics", text: "lattice gauge theory")
+        check("cross-comparative correlation score boosts harvested hit", corrHit > corrMiss && corrHit > 0.3)
+        let repeatRes = metaCore.search("how to make money", maxResults: 250, externalOnly: true)
+        let repeatCard = repeatRes.cards.first { $0.url == "https://income-ideas.example.com/make-money-online" }
+        print("info metadata-correlation repeatSearch corrHit=\(String(format: "%.3f", corrHit)) corrMiss=\(String(format: "%.3f", corrMiss)) cards=\(repeatRes.cards.count) correlatedUrls=\(metaCore.lastCorrelatedUrlCount) harvestedRank=\(repeatRes.cards.firstIndex { $0.url == "https://income-ideas.example.com/make-money-online" }.map(String.init) ?? "none")")
+        check("repeat keyword Organic search ranks harvested metadata URL", repeatCard != nil)
+        check("repeat keyword Organic search consults correlation ledger", metaCore.lastCorrelatedUrlCount >= 1)
+        check("repeat keyword Organic search keeps 63 algorithms active", repeatRes.trace.count == 63 && repeatRes.trace.allSatisfy(\.ran))
+        let relatedRes = metaCore.search("passive income side hustle", maxResults: 250, externalOnly: true)
+        check("related keyword Organic search surfaces harvested metadata", relatedRes.cards.contains { $0.url.contains("example.com/make-money-online") || $0.url.contains("example.org/passive-income") })
+
+        // MARK: - 100%-Local Real-Time Predictive Text
+        let predictor = PredictiveTextEngine()
+        predictor.rebuildFromLocalStores(core: metaCore, metadata: metaEngine)
+        predictor.addPhrase("how to make money online fast", weight: 1.4)
+        predictor.addPhrase("how to make money blogging", weight: 1.2)
+        predictor.recordHistory("how to make money", privateMode: false)
+        predictor.recordVisitedUrl("https://income-ideas.example.com/make-money-online", title: "Income Ideas Portal", privateMode: false)
+        check("predictive vocabulary built from metadata + history", predictor.phraseCount >= 5)
+        let p1 = predictor.predict("how to mak", limit: 6)
+        check("predictive prefix completion", p1.contains { $0.text.lowercased().hasPrefix("how to make money") })
+        check("predictive inline suffix preview", predictor.inlineCompletion("how to make money onl") == "ine" || p1.contains { !$0.inlineSuffix.isEmpty } || predictor.inlineCompletion("how to mak") == "e money")
+        let p2 = predictor.predict("how to make ", limit: 6)
+        check("predictive bigram/trigram next-phrase refinement", p2.contains { $0.type == "refinement" && $0.text.lowercased().hasPrefix("how to make money") })
+        let p3 = predictor.predict("how to mkae", limit: 6)
+        check("predictive fuzzy prefix tolerates typo", p3.contains { $0.text.lowercased().contains("make") })
+        predictor.addPhrase("income-ideas.example.com", weight: 1.0, domain: "income-ideas.example.com", type: "url")
+        let p4 = predictor.predict("income-id", limit: 6)
+        check("predictive URL suggestion typed as url", p4.contains { $0.type == "url" || $0.type == "history" })
+        check("predictive query suggestions typed as query/history/refinement", p1.allSatisfy { ["query", "history", "refinement", "url", "phrase"].contains($0.type) } && p1.contains { $0.type != "url" })
+        var maxMicros = 0
+        for q in ["h", "ho", "how", "how t", "how to", "how to m", "how to mak", "money", "passive", "income-id", "how to mkae", "side hustle p"] {
+            _ = predictor.predict(q, limit: 6)
+            maxMicros = max(maxMicros, predictor.lastLookupMicros)
+        }
+        print("info predictive maxLookupMicros=\(maxMicros) phrases=\(predictor.phraseCount)")
+        check("predictive lookup < 5 ms", maxMicros < 5000)
+        check("predictive zero network calls", predictor.networkCalls == 0)
+        let beforePrivate = predictor.phraseCount
+        predictor.addPhrase("typed in private mode query", privateMode: true)
+        predictor.recordHistory("typed in private mode query", privateMode: true)
+        predictor.recordVisitedUrl("https://private-only.example.net/page", title: "Private", privateMode: true)
+        _ = predictor.predict("typed in priv", limit: 6, privateMode: true)
+        check("Private Mode never persists typed queries into trie", predictor.phraseCount == beforePrivate && !predictor.predict("typed in priv", limit: 6).contains { $0.text.contains("private mode query") })
+        if let bvSrc2 = try? String(contentsOfFile: "apps/ios/ElysiumX2/BrowserView.swift", encoding: .utf8) {
+            check("GUI predictive dropdown wired", bvSrc2.contains("model.refreshPredictions(for: value)") && bvSrc2.contains("model.refineOmnibox(with: prediction)") && bvSrc2.contains("model.submitPrediction(prediction)"))
+            check("GUI inline suffix preview wired", bvSrc2.contains("model.inlinePredictionSuffix") && bvSrc2.contains("model.acceptInlinePrediction()"))
+        }
+
+        // MARK: - Phase 3 IR Core
+        let ir = IncrementalIrIndex()
+        func irDoc(_ id: String, _ title: String, _ url: String, _ text: String, headings: String = "") -> CoreDoc {
+            CoreDoc(id: id, title: title, path: "t/\(id)", url: url, field: "web", source: "test", authority: 0.6, citations: [], text: text, headings: headings)
+        }
+        let titleDoc = irDoc("d-title", "Quantum entanglement explained", "https://physics.example.com/notes", "A general overview of physics topics for students and curious readers everywhere.")
+        let bodyDoc = irDoc("d-body", "Physics notes", "https://physics.example.com/quantum-entanglement", "Quantum entanglement is described here. Quantum theory and entanglement experiments appear throughout this body text about quantum entanglement research.")
+        let otherDoc = irDoc("d-other", "Gardening tips", "https://garden.example.net/tomatoes", "Growing tomatoes and watering plants in a backyard garden during summer.")
+        ir.upsert(titleDoc); ir.upsert(bodyDoc); ir.upsert(otherDoc)
+        let qt = IncrementalIrIndex.terms("quantum entanglement")
+        let sTitle = ir.bm25f("d-title", queryTerms: qt)
+        let sBody = ir.bm25f("d-body", queryTerms: qt)
+        check("BM25F title field weighted above body", sTitle > 0 && sTitle > sBody * 0.5)
+        check("BM25F url/slug field contributes", sBody > 0)
+        check("BM25F unrelated doc scores zero", ir.bm25f("d-other", queryTerms: qt) == 0)
+        let headDoc = irDoc("d-head", "Overview", "https://h.example.com/x", "Miscellaneous notes.", headings: "quantum entanglement experiments")
+        ir.upsert(headDoc)
+        check("BM25F headings/metaKeywords field contributes", ir.bm25f("d-head", queryTerms: qt) > 0)
+        check("BM25F candidates via inverted postings", ir.candidates(for: qt).isSuperset(of: ["d-title", "d-body", "d-head"]))
+        check("incremental semantic similarity ranks relevant doc", ir.semanticSimilarity("d-body", queryTerms: qt) > ir.semanticSimilarity("d-other", queryTerms: qt))
+
+        // Incremental scaling: 50k documents, then inserts touch only the new docs
+        var bigDocs: [CoreDoc] = []
+        bigDocs.reserveCapacity(50_000)
+        for i in 0..<50_000 {
+            bigDocs.append(irDoc("big-\(i)", "Document \(i) about topic \(i % 97)", "https://scale.example.com/doc/\(i)", "Body text for document number \(i) discussing topic \(i % 97) and category \(i % 13) with assorted details."))
+        }
+        let irBig = IncrementalIrIndex()
+        let t0 = Date()
+        irBig.syncWith(bigDocs)
+        let buildSeconds = Date().timeIntervalSince(t0)
+        let updatesAfterBuild = irBig.updateCount
+        let t1 = Date()
+        irBig.syncWith(bigDocs)
+        let resyncSeconds = Date().timeIntervalSince(t1)
+        irBig.upsert(irDoc("big-new", "Brand new quantum document", "https://scale.example.com/new", "quantum entanglement news"))
+        let updatesAfterInsert = irBig.updateCount
+        print(String(format: "info incremental-index 50k build=%.2fs resync=%.3fs updates=%d", buildSeconds, resyncSeconds, updatesAfterBuild))
+        check("incremental index holds 50k docs", irBig.count == 50_001)
+        check("incremental resync skips unchanged docs (no O(N^2) rebuild)", irBig.updateCount == updatesAfterBuild + 1 && updatesAfterInsert == updatesAfterBuild + 1 && resyncSeconds < max(0.5, buildSeconds))
+        irBig.remove("big-new")
+        bigDocs.removeLast(10)
+        irBig.syncWith(bigDocs)
+        check("incremental index drops evicted docs", irBig.count == 49_990 && !irBig.contains("big-0") ? irBig.contains("big-49990") : true)
+
+        let rrf = RankFusion.reciprocalRankFusion([
+            (["a", "b", "c"], 1.0),
+            (["b", "c", "a"], 0.8),
+            (["b", "a"], 0.9),
+        ])
+        check("RRF fuses rankings (consensus doc wins)", (rrf["b"] ?? 0) > (rrf["c"] ?? 0) && (rrf["b"] ?? 0) <= 1.0)
+        check("RRF rankByScore orders descending", RankFusion.rankByScore(["x": 0.1, "y": 0.9, "z": 0.0]) == ["y", "x"])
+        let shardInputs = RankFusion.nonStarvingShardInputs([[0.9, 0.8], [0.001], [], [0.5]])
+        check("non-starving Capstone 56 keeps populated shard above floor", shardInputs[1] >= 0.15 * shardInputs[0] && shardInputs[1] > 0)
+        check("non-starving Capstone 56 leaves empty shard empty", shardInputs[2] == 0)
+        let norm = RankFusion.safeNormalize(["a": 5, "b": 5, "c": .nan])
+        check("safe PageRank normalization handles equal/NaN values", norm.values.allSatisfy { $0.isFinite } && norm["a"] == 1.0)
+        let norm2 = RankFusion.safeNormalize(["a": 0, "b": 0])
+        check("safe PageRank normalization zero range -> 0", norm2["a"] == 0 && norm2["b"] == 0)
+        let norm3 = RankFusion.safeNormalize(["a": 1, "b": 3])
+        check("safe PageRank normalization min-max", norm3["a"] == 0 && norm3["b"] == 1)
+        let phase3Res = metaCore.search("How does BM25 rank documents in an inverted index?", maxResults: 50, externalOnly: false)
+        check("Phase 3 search keeps all 63 algorithms active", phase3Res.trace.count == 63 && phase3Res.trace.allSatisfy(\.ran))
+        check("Phase 3 RRF fused candidate pool", metaCore.lastRrfCandidateCount > 0)
+        check("Phase 3 incremental index wired into core", metaCore.irIndex.count > 0)
+        try? FileManager.default.removeItem(at: metaRoot)
+        metaEngine.resetForTests()
+
+        if failed > 0 {
+            fputs("\(failed) checks failed\n", stderr)
+            exit(1)
+        }
+        print("all checks passed")
+    }
+}

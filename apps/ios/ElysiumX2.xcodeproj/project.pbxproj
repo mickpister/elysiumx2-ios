@@ -1,0 +1,319 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+		A10000000000000000000001 /* ElysiumX2App.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ElysiumX2App.swift; sourceTree = "<group>"; };
+		A10000000000000000000002 /* BrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserView.swift; sourceTree = "<group>"; };
+		A10000000000000000000003 /* SearchCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchCore.swift; sourceTree = "<group>"; };
+		A10000000000000000000004 /* DnsShield.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DnsShield.swift; sourceTree = "<group>"; };
+		A10000000000000000000005 /* PqcBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PqcBridge.swift; sourceTree = "<group>"; };
+		A10000000000000000000091 /* Md6.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Md6.swift; sourceTree = "<group>"; };
+		A10000000000000000000092 /* Sha512.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sha512.swift; sourceTree = "<group>"; };
+		A10000000000000000000093 /* VaultDerive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultDerive.swift; sourceTree = "<group>"; };
+		A10000000000000000000094 /* Argon2.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Argon2.swift; sourceTree = "<group>"; };
+		A10000000000000000000095 /* Keccak.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Keccak.swift; sourceTree = "<group>"; };
+		A10000000000000000000096 /* Aead.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Aead.swift; sourceTree = "<group>"; };
+		A10000000000000000000097 /* MlKem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MlKem.swift; sourceTree = "<group>"; };
+		A10000000000000000000098 /* MlDsa.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MlDsa.swift; sourceTree = "<group>"; };
+		A10000000000000000000099 /* VaultCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultCrypto.swift; sourceTree = "<group>"; };
+		A1000000000000000000009A /* PasswordVault.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PasswordVault.swift; sourceTree = "<group>"; };
+		A1000000000000000000009B /* VaultView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultView.swift; sourceTree = "<group>"; };
+		A1000000000000000000009C /* FiveStage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FiveStage.swift; sourceTree = "<group>"; };
+		A1000000000000000000009D /* ElysiumCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ElysiumCore.swift; sourceTree = "<group>"; };
+		A1000000000000000000009E /* OriginClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OriginClient.swift; sourceTree = "<group>"; };
+		A1000000000000000000009F /* WrapClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WrapClient.swift; sourceTree = "<group>"; };
+		A100000000000000000000B0 /* LogoAsset.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogoAsset.swift; sourceTree = "<group>"; };
+		A100000000000000000000B1 /* LiveSearch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveSearch.swift; sourceTree = "<group>"; };
+		A100000000000000000000B2 /* Schnorr.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Schnorr.swift; sourceTree = "<group>"; };
+		A100000000000000000000B3 /* DnsAnchor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DnsAnchor.swift; sourceTree = "<group>"; };
+		A100000000000000000000B4 /* Sha256.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sha256.swift; sourceTree = "<group>"; };
+		A100000000000000000000B5 /* IpfsLock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IpfsLock.swift; sourceTree = "<group>"; };
+		A100000000000000000000B6 /* CertbotWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CertbotWire.swift; sourceTree = "<group>"; };
+		A100000000000000000000D1 /* MetadataCorrelationEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetadataCorrelationEngine.swift; sourceTree = "<group>"; };
+		A100000000000000000000D2 /* PredictiveTextEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PredictiveTextEngine.swift; sourceTree = "<group>"; };
+		A100000000000000000000D3 /* IncrementalIrIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IncrementalIrIndex.swift; sourceTree = "<group>"; };
+		A100000000000000000000B7 /* OrganicCrawler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrganicCrawler.swift; sourceTree = "<group>"; };
+		A10000000000000000000006 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		A10000000000000000000007 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A10000000000000000000008 /* Resources */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Resources; sourceTree = "<group>"; };
+		A10000000000000000000009 /* ElysiumX2.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ElysiumX2.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000000000000000000011 /* ElysiumX2App.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000001 /* ElysiumX2App.swift */; };
+		A10000000000000000000012 /* BrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000002 /* BrowserView.swift */; };
+		A10000000000000000000013 /* SearchCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000003 /* SearchCore.swift */; };
+		A10000000000000000000014 /* DnsShield.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000004 /* DnsShield.swift */; };
+		A10000000000000000000015 /* PqcBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000005 /* PqcBridge.swift */; };
+		A100000000000000000000A1 /* Md6.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000091 /* Md6.swift */; };
+		A100000000000000000000A2 /* Sha512.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000092 /* Sha512.swift */; };
+		A100000000000000000000A3 /* VaultDerive.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000093 /* VaultDerive.swift */; };
+		A100000000000000000000A4 /* Argon2.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000094 /* Argon2.swift */; };
+		A100000000000000000000A5 /* Keccak.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000095 /* Keccak.swift */; };
+		A100000000000000000000A6 /* Aead.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000096 /* Aead.swift */; };
+		A100000000000000000000A7 /* MlKem.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000097 /* MlKem.swift */; };
+		A100000000000000000000A8 /* MlDsa.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000098 /* MlDsa.swift */; };
+		A100000000000000000000A9 /* VaultCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000099 /* VaultCrypto.swift */; };
+		A100000000000000000000AA /* PasswordVault.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000009A /* PasswordVault.swift */; };
+		A100000000000000000000AB /* VaultView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000009B /* VaultView.swift */; };
+		A100000000000000000000AC /* FiveStage.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000009C /* FiveStage.swift */; };
+		A100000000000000000000AD /* ElysiumCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000009D /* ElysiumCore.swift */; };
+		A100000000000000000000AE /* OriginClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000009E /* OriginClient.swift */; };
+		A100000000000000000000AF /* WrapClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000009F /* WrapClient.swift */; };
+		A100000000000000000000C0 /* LogoAsset.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B0 /* LogoAsset.swift */; };
+		A100000000000000000000C1 /* LiveSearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B1 /* LiveSearch.swift */; };
+		A100000000000000000000C2 /* Schnorr.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B2 /* Schnorr.swift */; };
+		A100000000000000000000C3 /* DnsAnchor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B3 /* DnsAnchor.swift */; };
+		A100000000000000000000C4 /* Sha256.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B4 /* Sha256.swift */; };
+		A100000000000000000000C5 /* IpfsLock.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B5 /* IpfsLock.swift */; };
+		A100000000000000000000C6 /* CertbotWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B6 /* CertbotWire.swift */; };
+		A100000000000000000000C7 /* OrganicCrawler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B7 /* OrganicCrawler.swift */; };
+		A10000000000000000000016 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000006 /* Assets.xcassets */; };
+		A10000000000000000000017 /* Resources in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000008 /* Resources */; };
+		A10000000000000000000021 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000011 /* ElysiumX2App.swift in Sources */,
+				A10000000000000000000012 /* BrowserView.swift in Sources */,
+				A10000000000000000000013 /* SearchCore.swift in Sources */,
+				A10000000000000000000014 /* DnsShield.swift in Sources */,
+				A10000000000000000000015 /* PqcBridge.swift in Sources */,
+				A100000000000000000000A1 /* Md6.swift in Sources */,
+				A100000000000000000000A2 /* Sha512.swift in Sources */,
+				A100000000000000000000A3 /* VaultDerive.swift in Sources */,
+				A100000000000000000000A4 /* Argon2.swift in Sources */,
+				A100000000000000000000A5 /* Keccak.swift in Sources */,
+				A100000000000000000000A6 /* Aead.swift in Sources */,
+				A100000000000000000000A7 /* MlKem.swift in Sources */,
+				A100000000000000000000A8 /* MlDsa.swift in Sources */,
+				A100000000000000000000A9 /* VaultCrypto.swift in Sources */,
+				A100000000000000000000AA /* PasswordVault.swift in Sources */,
+				A100000000000000000000AB /* VaultView.swift in Sources */,
+				A100000000000000000000AC /* FiveStage.swift in Sources */,
+				A100000000000000000000AD /* ElysiumCore.swift in Sources */,
+				A100000000000000000000AE /* OriginClient.swift in Sources */,
+				A100000000000000000000AF /* WrapClient.swift in Sources */,
+				A100000000000000000000C0 /* LogoAsset.swift in Sources */,
+				A100000000000000000000C1 /* LiveSearch.swift in Sources */,
+				A100000000000000000000C2 /* Schnorr.swift in Sources */,
+				A100000000000000000000C3 /* DnsAnchor.swift in Sources */,
+				A100000000000000000000C4 /* Sha256.swift in Sources */,
+				A100000000000000000000C5 /* IpfsLock.swift in Sources */,
+				A100000000000000000000C6 /* CertbotWire.swift in Sources */,
+				A100000000000000000000C7 /* OrganicCrawler.swift in Sources */,
+				A100000000000000000000E3 /* IncrementalIrIndex.swift in Sources */,
+				A100000000000000000000E2 /* PredictiveTextEngine.swift in Sources */,
+				A100000000000000000000E1 /* MetadataCorrelationEngine.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000000000000000000022 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000016 /* Assets.xcassets in Resources */,
+				A10000000000000000000017 /* Resources in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000000000000000000023 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000000000000000000031 /* ElysiumX2 */ = {
+			isa = PBXGroup;
+			children = (
+				A10000000000000000000001 /* ElysiumX2App.swift */,
+				A10000000000000000000002 /* BrowserView.swift */,
+				A10000000000000000000003 /* SearchCore.swift */,
+				A10000000000000000000004 /* DnsShield.swift */,
+				A10000000000000000000005 /* PqcBridge.swift */,
+				A10000000000000000000091 /* Md6.swift */,
+				A10000000000000000000092 /* Sha512.swift */,
+				A10000000000000000000093 /* VaultDerive.swift */,
+				A10000000000000000000094 /* Argon2.swift */,
+				A10000000000000000000095 /* Keccak.swift */,
+				A10000000000000000000096 /* Aead.swift */,
+				A10000000000000000000097 /* MlKem.swift */,
+				A10000000000000000000098 /* MlDsa.swift */,
+				A10000000000000000000099 /* VaultCrypto.swift */,
+				A1000000000000000000009A /* PasswordVault.swift */,
+				A1000000000000000000009B /* VaultView.swift */,
+				A1000000000000000000009C /* FiveStage.swift */,
+				A1000000000000000000009D /* ElysiumCore.swift */,
+				A1000000000000000000009E /* OriginClient.swift */,
+				A1000000000000000000009F /* WrapClient.swift */,
+				A100000000000000000000B0 /* LogoAsset.swift */,
+				A100000000000000000000B1 /* LiveSearch.swift */,
+				A100000000000000000000B2 /* Schnorr.swift */,
+				A100000000000000000000B3 /* DnsAnchor.swift */,
+				A100000000000000000000B4 /* Sha256.swift */,
+				A100000000000000000000B5 /* IpfsLock.swift */,
+				A100000000000000000000B6 /* CertbotWire.swift */,
+				A100000000000000000000B7 /* OrganicCrawler.swift */,
+				A100000000000000000000D1 /* MetadataCorrelationEngine.swift */,
+				A100000000000000000000D2 /* PredictiveTextEngine.swift */,
+				A100000000000000000000D3 /* IncrementalIrIndex.swift */,
+				A10000000000000000000006 /* Assets.xcassets */,
+				A10000000000000000000007 /* Info.plist */,
+				A10000000000000000000008 /* Resources */,
+			);
+			path = ElysiumX2;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000032 = {
+			isa = PBXGroup;
+			children = (
+				A10000000000000000000031 /* ElysiumX2 */,
+				A10000000000000000000041 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A10000000000000000000041 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A10000000000000000000009 /* ElysiumX2.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000051 /* ElysiumX2 */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A10000000000000000000071 /* Build configuration list for PBXNativeTarget "ElysiumX2" */;
+			buildPhases = (
+				A10000000000000000000021 /* Sources */,
+				A10000000000000000000022 /* Resources */,
+				A10000000000000000000023 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ElysiumX2;
+			productName = ElysiumX2;
+			productReference = A10000000000000000000009 /* ElysiumX2.app */;
+			productType = "com.apple.product-type.application";
+		};
+		A10000000000000000000061 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				LastUpgradeCheck = 1500;
+				TargetAttributes = {
+					A10000000000000000000051 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+				};
+			};
+			buildConfigurationList = A10000000000000000000072 /* Build configuration list for PBXProject "ElysiumX2" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = A10000000000000000000032;
+			productRefGroup = A10000000000000000000041 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A10000000000000000000051 /* ElysiumX2 */,
+			);
+		};
+		A10000000000000000000081 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ElysiumX2/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 1.0.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.elysiumx2.browser;
+				SKIP_INSTALL = NO;
+				INSTALL_PATH = "$(LOCAL_APPS_DIR)";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A10000000000000000000082 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ElysiumX2/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 1.0.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.elysiumx2.browser;
+				SKIP_INSTALL = NO;
+				INSTALL_PATH = "$(LOCAL_APPS_DIR)";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		A10000000000000000000083 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		A10000000000000000000084 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+			};
+			name = Release;
+		};
+		A10000000000000000000071 /* Build configuration list for PBXNativeTarget "ElysiumX2" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A10000000000000000000081 /* Debug */,
+				A10000000000000000000082 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A10000000000000000000072 /* Build configuration list for PBXProject "ElysiumX2" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A10000000000000000000083 /* Debug */,
+				A10000000000000000000084 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+	};
+	rootObject = A10000000000000000000061 /* Project object */;
+}
