@@ -556,6 +556,95 @@ enum LinuxSelfTest {
         try? FileManager.default.removeItem(at: metaRoot)
         metaEngine.resetForTests()
 
+        // Claim #4: IPFS skipped-epoch chain (same parent advances, parent rotation needs bounded prev_cid walk)
+        do {
+            let fixturePaths = ["apps/ios/fixtures/ipfs-epoch-chain.json", "fixtures/ipfs-epoch-chain.json", "../fixtures/ipfs-epoch-chain.json"]
+            let fixtureData = fixturePaths.lazy.compactMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }.first
+            if let fixtureData, let fx = (try? JSONSerialization.jsonObject(with: fixtureData)) as? [String: Any],
+               let anchors = fx["anchors"] as? [String: [String: Any]], let parents = fx["parents"] as? [String: [String: String]] {
+                let domain = fx["domain"] as! String
+                let child = fx["child"] as! String
+                let ep = fx["ep"] as! String
+                let issued = Int64((fx["issued"] as! NSNumber).int64Value)
+                var store: [String: Data] = [:]
+                var cidOf: [String: String] = [:]
+                for (name, a) in anchors {
+                    let cid = a["cid"] as! String
+                    cidOf[name] = cid
+                    store[cid] = Data(base64Encoded: a["b64"] as! String)
+                }
+                func parentKeys(_ p: String) -> (fp: String, ecdsa: Data, mldsa: Data) {
+                    let d = parents[p]!
+                    return (d["fp"]!, Data(hex: d["ecdsa"]!)!, Data(hex: d["mldsa"]!)!)
+                }
+                let storeDir = FileManager.default.temporaryDirectory.appendingPathComponent("pss113-ipfs-\(UUID().uuidString)", isDirectory: true)
+                AnchorCache.configureStorage(storeDir.appendingPathComponent("anchors.json"))
+                IpfsLock.nowSeconds = { issued + 3600 }
+                var served: Set<String> = []
+                IpfsLock.fetcher = { url in
+                    guard let cid = url.split(separator: "/").last.map(String.init), served.contains(cid) else { return nil }
+                    return store[cid]
+                }
+                func verify(_ name: String, parent: String, serve: [String]) -> IpfsLockResult {
+                    let k = parentKeys(parent)
+                    served = Set(([name] + serve).compactMap { cidOf[$0] })
+                    return IpfsLock.verify(dns: ["ipfs_cid": cidOf[name]!, "ipfs_epoch": String(anchors[name]!["epoch"] as! Int)], domain: domain, port: 443, parentPubFp: k.fp, childPubFp: child, epSha3: ep, ecdsaPk: k.ecdsa, mldsaPk: k.mldsa)
+                }
+                func reset(_ seed: String = "a1") {
+                    AnchorCache.configureStorage(storeDir.appendingPathComponent("anchors.json"))
+                    AnchorCache.entries.removeAll(); AnchorCache.tombstones.removeAll()
+                    let r = verify(seed, parent: "A", serve: [])
+                    check("Claim #4 seed cached epoch 1 (\(seed))", r.outcome == "verified")
+                }
+                reset()
+                var r = verify("a3", parent: "A", serve: [])
+                check("Claim #4 epoch 1 -> 3 same parent without intermediates accepted", r.outcome == "verified" && AnchorCache.get(domain)?.epoch == 3)
+                reset()
+                r = verify("a5", parent: "A", serve: [])
+                check("Claim #4 epoch 1 -> 5 same parent without intermediates accepted", r.outcome == "verified" && AnchorCache.get(domain)?.epoch == 5)
+                reset()
+                r = verify("a5", parent: "A", serve: ["a2", "a3", "a4"])
+                check("Claim #4 epoch 1 -> 5 same parent with reachable prev_cid chain accepted", r.outcome == "verified")
+                reset()
+                r = verify("a2", parent: "A", serve: [])
+                check("Claim #4 epoch 1 -> 2 direct same parent accepted", r.outcome == "verified")
+                reset()
+                r = verify("b3_nochain", parent: "B", serve: [])
+                check("Claim #4 skipped epoch with changed parent and no chain rejected", r.outcome == "failed" && (r.reason ?? "").contains(rogueReinstall))
+                reset()
+                r = verify("b3_chain", parent: "B", serve: [])
+                check("Claim #4 skipped epoch with changed parent, intermediate unreachable rejected", r.outcome == "failed")
+                reset()
+                r = verify("b3_selfsigned", parent: "B", serve: ["a2"])
+                check("Claim #4 skipped epoch rotation not signed by cached parent rejected", r.outcome == "failed")
+                reset()
+                r = verify("b3_chain", parent: "B", serve: ["a2"])
+                check("Claim #4 skipped epoch rotation signed by cached parent with full chain accepted", r.outcome == "verified" && AnchorCache.get(domain)?.epoch == 3)
+                reset()
+                r = verify("b2_direct", parent: "B", serve: [])
+                check("Claim #4 direct epoch 1 -> 2 rotation signed by cached parent accepted", r.outcome == "verified")
+                reset()
+                _ = verify("a3", parent: "A", serve: [])
+                r = verify("a1", parent: "A", serve: [])
+                check("Claim #4 epoch rollback 3 -> 1 rejected", r.outcome == "failed" && (r.reason ?? "").contains("rollback"))
+                reset()
+                r = verify("a1_alt", parent: "A", serve: [])
+                check("Claim #4 same-epoch equivocation rejected", r.outcome == "failed" && (r.reason ?? "").contains("equivocation"))
+                IpfsLock.fetcher = nil
+                IpfsLock.nowSeconds = nil
+                AnchorCache.configureStorage(nil)
+                try? FileManager.default.removeItem(at: storeDir)
+            } else {
+                check("Claim #4 IPFS fixture present", false)
+            }
+        }
+
+        // Claim #4 diagnostic: Taproot PQC key / tweak mismatch is named in the failure reason
+        do {
+            let bad = TaprootMerge.verify(meta: trMeta, observed: TaprootMergeObserved(domain: "example.com", ipv4: "203.0.113.10", ipv6: "2001:DB8::10", port: 443, pqcMldsa65PubSha256: String(repeating: "c3", count: 32), pqcMlkem768PubSha256: trKem, liveLeafPubKeyHex: trLive))
+            check("Claim #4 Taproot PQC key mismatch detected", !bad.valid && (bad.reason ?? "").contains("curve check failed"))
+        }
+
         if failed > 0 {
             fputs("\(failed) checks failed\n", stderr)
             exit(1)

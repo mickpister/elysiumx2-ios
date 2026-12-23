@@ -35,6 +35,10 @@ final class PqcBridge {
     }
 
     func leaf(for host: String) -> Data? { pkByHost[host] }
+    /// Hosts with a bound overlay session (used by the elysium://pqc Security & Lock cards).
+    var boundOriginHosts: Set<String> { boundHosts }
+    /// Number of cookies sealed in the local Tier-2 vault for this host.
+    func sealedCookieCount(for host: String) -> Int { cookieNames[host]?.count ?? 0 }
     func sid(for host: String) -> String? { sidByHost[host] }
 
     @discardableResult

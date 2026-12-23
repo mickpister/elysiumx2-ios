@@ -1,3 +1,6 @@
+#if canImport(UIKit)
+import UIKit
+#endif
 import SwiftUI
 import WebKit
 import Security
@@ -67,6 +70,105 @@ struct SiteFaviconView: View {
     }
 }
 
+// MARK: - Top-left eX² search-loading indicator (spinning logo + tiny "crawling" with 3 bouncing dots)
+
+enum SearchLoadingLogo {
+    static let image: UIImage? = {
+        guard let comma = LogoAsset.dataURI.firstIndex(of: ","),
+              let data = Data(base64Encoded: String(LogoAsset.dataURI[LogoAsset.dataURI.index(after: comma)...])) else { return nil }
+        return UIImage(data: data)
+    }()
+    /// One full revolution every ~690 ms.
+    static let revolutionSeconds = 0.69
+    /// Dot bounce cycle ~480 ms, staggered 0.0 s / 0.12 s / 0.24 s.
+    static let dotCycleSeconds = 0.48
+    static let dotStagger: [Double] = [0.0, 0.12, 0.24]
+}
+
+struct SearchLoadingLogoIndicator: View {
+    let searching: Bool
+    let elevatedColor: Color
+    let textColor: Color
+    @State private var spinning = false
+
+    var body: some View {
+        ZStack {
+            Group {
+                if let logo = SearchLoadingLogo.image {
+                    Image(uiImage: logo)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                        .frame(width: 32, height: 32)
+                        .clipShape(Circle())
+                } else {
+                    Image(systemName: "house")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(textColor)
+                }
+            }
+            .rotationEffect(.degrees(spinning ? 360 : 0))
+            .animation(spinning ? .linear(duration: SearchLoadingLogo.revolutionSeconds).repeatForever(autoreverses: false) : .none, value: spinning)
+        }
+        .frame(width: 36, height: 36)
+        .background(elevatedColor)
+        .clipShape(Circle())
+        // Caption is overlaid below the icon so showing it never changes the toolbar height.
+        .overlay(alignment: .top) {
+            SearchCrawlingCaption(searching: searching, textColor: textColor)
+                .offset(y: 35)
+                .opacity(searching ? 1 : 0)
+                .allowsHitTesting(false)
+        }
+        .onAppear { spinning = searching }
+        .onChange(of: searching) { active in
+            if active {
+                spinning = false
+                DispatchQueue.main.async { spinning = true }
+            } else {
+                // Snap cleanly back to 0° when results load, fail, or the search is cancelled.
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { spinning = false }
+            }
+        }
+    }
+}
+
+struct SearchCrawlingCaption: View {
+    let searching: Bool
+    let textColor: Color
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !searching)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            HStack(spacing: 0) {
+                Text("crawling")
+                ForEach(0..<3, id: \.self) { index in
+                    let phase = dotPhase(t - SearchLoadingLogo.dotStagger[index])
+                    Text(".")
+                        .offset(y: -2.5 * phase)
+                        .opacity(0.25 + 0.75 * phase)
+                }
+            }
+            .font(.system(size: 7, weight: .semibold))
+            .foregroundColor(textColor)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: true)
+        }
+        .fixedSize(horizontal: true, vertical: true)
+        .accessibilityHidden(!searching)
+    }
+
+    /// 0 -> 1 -> 0 over one ~480 ms cycle (raised and bright at the peak).
+    private func dotPhase(_ time: Double) -> Double {
+        guard searching else { return 0 }
+        let cycle = SearchLoadingLogo.dotCycleSeconds
+        let x = time.truncatingRemainder(dividingBy: cycle) / cycle
+        return 0.5 - 0.5 * cos(2 * Double.pi * (x < 0 ? x + 1 : x))
+    }
+}
+
 struct BrowserView: View {
     @StateObject private var model = BrowserModel()
     @AppStorage("elysium_theme") private var themeName = "dark"
@@ -94,16 +196,11 @@ struct BrowserView: View {
                 // Compact unified URL + Search header bar (iPhone SE 375pt & iPad responsive)
                 HStack(spacing: 5) {
                     Button(action: { menuOpen = false; model.openInternal("elysium://newtab") }) {
-                        Image(systemName: "house")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundColor(textColor)
-                            .frame(width: 36, height: 36)
-                            .background(elevatedColor)
-                            .clipShape(Circle())
+                        SearchLoadingLogoIndicator(searching: model.isSearching, elevatedColor: elevatedColor, textColor: textColor)
                     }
                     .frame(minWidth: 40, minHeight: 44)
                     .contentShape(Rectangle())
-                    .accessibilityLabel("Home")
+                    .accessibilityLabel(model.isSearching ? "Searching" : "Home")
 
                     HStack(spacing: 6) {
                         if model.lock.lock != "none" {
@@ -781,6 +878,9 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
     @Published var searchMode: SearchMode = .elysiumOnly
     @Published var activeTab: SearchTab = .organic
     @Published var isSearchView = false
+    /// True while any Organic or Web Compare search (including pagination, tab switches, re-runs) is running.
+    @Published var isSearching = false
+    private var searchingGeneration = 0
     @Published var currentQuery = ""
     @Published var currentPage = 1
     @Published var isPrivateMode = false
@@ -1002,12 +1102,17 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
         return "elysium://search?q=\(encoded)&tab=\(tab.rawValue)&page=\(max(1, page))"
     }
 
+    private func finishSearching(_ gen: Int) {
+        if searchingGeneration == gen { isSearching = false }
+    }
+
     func openSearch(query: String, tab: SearchTab, page: Int) {
         openInternal(makeSearchURL(query: query, tab: tab, page: page))
     }
 
     func loadRemote(_ url: URL) {
         searchGeneration += 1
+        isSearching = false
         isSearchView = false
         if let host = url.host { dns.lookup(host) { _ in } }
         guard let proxied = OriginRewrite.proxied(url) else { return }
@@ -1016,6 +1121,7 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
 
     func openGopher(_ rawURL: String) {
         searchGeneration += 1
+        isSearching = false
         let gen = searchGeneration
         isSearchView = false
         omnibox = rawURL
@@ -1063,6 +1169,7 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
         }
         searchGeneration += 1
         let gen = searchGeneration
+        isSearching = false
         let comps = URLComponents(string: url)
         let qItems = comps?.queryItems ?? []
 
@@ -1079,6 +1186,8 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
             omnibox = query
             pageURL = url
             refreshLock(url)
+            searchingGeneration = gen
+            isSearching = true
 
             if tab == .organic && searchMode == .elysiumOnly {
                 // Pure standalone Organic 1 + 5 + 55 + 2 search with live hybrid organic crawl — ZERO external search-engine scraping!
@@ -1102,6 +1211,7 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
                     let html = self.renderOrganicResults(query: query, searchRes: fresh, page: self.currentPage, mixedScrapes: nil)
                     DispatchQueue.main.async {
                         if self.searchGeneration == gen {
+                            self.finishSearching(gen)
                             self.webView.loadHTMLString(html, baseURL: URL(string: "https://elysium.local/"))
                         }
                     }
@@ -1117,6 +1227,7 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
                     let html = self.renderWebCompare(query: query, report: report, page: self.currentPage)
                     DispatchQueue.main.async {
                         if self.searchGeneration == gen {
+                            self.finishSearching(gen)
                             self.webView.loadHTMLString(html, baseURL: URL(string: "https://elysium.local/"))
                         }
                     }
@@ -1133,6 +1244,7 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
                 let html = self.renderOrganicResults(query: query, searchRes: fresh, page: self.currentPage, mixedScrapes: report)
                 DispatchQueue.main.async {
                     if self.searchGeneration == gen {
+                        self.finishSearching(gen)
                         self.webView.loadHTMLString(html, baseURL: URL(string: "https://elysium.local/"))
                     }
                 }
@@ -1468,8 +1580,8 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
         if url.contains("elysium://shield") {
             return page("Shield", "<div class='card'><h3>Tracker &amp; Ad Shield</h3><pre>\(escape(shield.statusJSON()))</pre></div>")
         }
-        if url.contains("elysium://pqc") {
-            return page("PQC Security", "<div class='card'><h3>Post-Quantum Transport &amp; Lock</h3><pre>\(escape(pqc.statusJSON()))</pre></div>")
+        if url.contains("elysium://pqc") || url.contains("elysium://security") {
+            return page("PQC Security & Lock", renderPqcSecurity())
         }
         if url.contains("elysium://cookies") {
             return page("Cookie Vault", """
@@ -1491,6 +1603,44 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
             return page("Feedback", "<div class='card'><p>Recorded feedback for \(escape(id)).</p></div>")
         }
         return home()
+    }
+
+    /// elysium://pqc Security & Lock page (4-OS parity with Android, macOS, Windows): one card per bound HTTPS origin.
+    private func renderPqcSecurity() -> String {
+        let status = (try? JSONSerialization.jsonObject(with: Data(pqc.statusJSON().utf8))) as? [String: Any]
+        let keyring = status?["keyring"] as? [String: Any] ?? [:]
+        let fingerprint = keyring["fingerprint"] as? String ?? ""
+        let mlDsa = keyring["mlDsa"] as? String ?? "ML-DSA-65"
+        let kem = keyring["kem"] as? String ?? "ML-KEM-768"
+        let hosts = Set(WrapRuntime.modes.keys).union(pqc.boundOriginHosts).sorted()
+        let cards = hosts.map { host -> String in
+            let inspection = WrapRuntime.inspection(host: host, fingerprint: pqc.leaf(for: host).map { VaultCrypto.sha3_256($0).hex } ?? "", tlsVersion: pqc.tlsVersion(for: host) ?? "", failed: pqc.isFailed(host))
+            let color = inspection.lock.isEmpty ? (inspection.mode == "UNIDIRECTIONAL" ? "maroon" : "") : inspection.lock
+            let title = inspection.title.isEmpty ? (color == "maroon" ? "Unidirectional browser-side overlay" : (inspection.badge ?? "")) : inspection.title
+            return "<div class='card'><h3>\(escape(host)) · \(escape(color.isEmpty ? "—" : color.uppercased()))</h3>" +
+                "<p>\(escape(title))</p>" +
+                pqcStatusLines(inspection, sealedCookies: pqc.sealedCookieCount(for: host)) +
+                "</div>"
+        }.joined()
+        return """
+        <div class="card"><p>Dynamic keyring fingerprint: <strong>\(escape(fingerprint))</strong></p>
+        <p class="muted">\(escape(mlDsa)) · \(escape(kem)) · active K_sess suite follows the bound origin.</p></div>
+        \(cards.isEmpty ? "<div class='card'><p class='muted'>No HTTPS origin bound yet.</p></div>" : cards)
+        """
+    }
+
+    /// elysium://pqc card status lines. Maroon (non-Certbot) origins run only the local unidirectional
+    /// browser-side overlay, so the server-side Certbot tier fields would all read n/a; show plain
+    /// Browser Overlay / Server Certbot status instead. Certbot-enabled origins (Green, Amber, Red)
+    /// keep the full Tier 1/2/3, active K_sess suite and sealed cookie detail.
+    private func pqcStatusLines(_ inspection: LockInspection, sealedCookies: Int) -> String {
+        if inspection.lock == "maroon" && inspection.mode == "UNIDIRECTIONAL" {
+            return "<p>Browser Overlay: Active (TLS leaf-bound · Unidirectional PQC · \(sealedCookies) sealed cookies)</p>" +
+                "<p>Server Certbot: Not installed on this site (standard HTTPS)</p>"
+        }
+        return "<p>Tier 1: \(escape(inspection.algSuite ?? "n/a")) · Tier 2: \(escape(inspection.dnsQuorum ?? "n/a"))</p>" +
+            "<p>Tier 3: \(escape(inspection.ipfsLock ?? "Not Enabled")) · \(escape(inspection.ipfsCid ?? "n/a")) · epoch \(escape(inspection.ipfsEpoch.map(String.init) ?? "n/a"))</p>" +
+            "<p>Active K_sess suite: \(escape(inspection.suite ?? "none")) · Sealed cookies: \(sealedCookies)</p>"
     }
 
     private func renderWiki() -> String {

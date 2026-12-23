@@ -419,7 +419,11 @@ enum WrapRuntime {
             if !mergeRes.valid {
                 updated.badge = "Tamper / Cert-Firewall Violation / Rogue Reinstall"
                 updated.title = updated.badge
-                updated.reason = mergeRes.reason ?? "taproot_merge curve check failed"
+                let taprootReason = mergeRes.reason ?? "taproot_merge curve check failed"
+                // Claim #4 diagnostic: the tweak binds SHA-256(ML-DSA-65) and SHA-256(ML-KEM) PQC key hashes.
+                updated.reason = taprootReason.contains("curve check failed") && !taprootReason.contains("taproot PQC key mismatch")
+                    ? "\(taprootReason) [taproot PQC key mismatch]"
+                    : taprootReason
                 return updated
             }
         }

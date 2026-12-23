@@ -171,9 +171,13 @@ enum CanonicalJson {
         if let array = value as? [Any] {
             return "[" + array.map(encode).joined(separator: ",") + "]"
         }
-        if let flag = value as? Bool { return flag ? "true" : "false" }
+        // Linux Foundation bridges JSON integers 0/1 to Bool, so detect real JSON booleans via NSNumber objCType first.
         if let number = value as? NSNumber {
-            if String(cString: number.objCType) == "c" { return number.boolValue ? "true" : "false" }
+            if String(cString: number.objCType) == "c" || type(of: value) == type(of: NSNumber(value: true)) && String(cString: number.objCType) != "i" && String(cString: number.objCType) != "q" {
+                return number.boolValue ? "true" : "false"
+            }
+        } else if let flag = value as? Bool { return flag ? "true" : "false" }
+        if let number = value as? NSNumber {
             let double = number.doubleValue
             if double == Double(number.int64Value) { return String(number.int64Value) }
             return number.stringValue
@@ -185,7 +189,18 @@ enum CanonicalJson {
     private static func quote(_ text: String) -> String {
         let data = try? JSONSerialization.data(withJSONObject: [text])
         let raw = data.flatMap { String(data: $0, encoding: .utf8) } ?? "\"\""
-        return String(raw.dropFirst().dropLast())
+        // Foundation escapes "/" as "\/"; Certbot/TypeScript canonical JSON (JSON.stringify) leaves "/" unescaped.
+        var unescaped = ""
+        var iterator = raw.makeIterator()
+        while let ch = iterator.next() {
+            if ch == "\\", let next = iterator.next() {
+                if next != "/" { unescaped.append(ch) }
+                unescaped.append(next)
+            } else {
+                unescaped.append(ch)
+            }
+        }
+        return String(unescaped.dropFirst().dropLast())
     }
 }
 
@@ -525,7 +540,8 @@ enum IpfsLock {
         if !fieldsOk { return result("failed", "broadcast coherence mismatch") }
         let liveCompressed = ecdsaPk.flatMap(Schnorr.compressed)
         let liveOk = liveCompressed == payloadParent && mldsaPk == payloadMl && HybridSig.verifyCertbotHybrid(message: message, ecdsaSig: envelope["ecdsa_sig_b64"] as? String, mldsaSig: envelope["mldsa65_sig_b64"] as? String, sigAlg: envelope["sig_alg"] as? String, ecdsaPk: ecdsaPk, mldsaPk: mldsaPk)
-        // F10: Enforce strict epoch monotonicity and anti-equivocation while unexpired anchor is active
+        // F10 + Claim #4: strict epoch monotonicity / anti-equivocation; skipped epochs accepted for the same parent
+        var rotationAuthorized = false
         if let active, now <= active.expiresAt {
             if epoch < active.epoch {
                 return result("failed", "IPFS anchor epoch rollback rejected", issued: issued, expires: expires, epoch: epoch)
@@ -533,17 +549,34 @@ enum IpfsLock {
             if epoch == active.epoch && cid != active.cid {
                 return result("failed", "IPFS anchor epoch equivocation rejected", issued: issued, expires: expires, epoch: epoch)
             }
-            if cid != active.cid && (payload["prev_cid"] as? String) != active.cid {
-                if active.parentPubFp.lowercased() != ((payload["parent_pub_fp"] as? String) ?? "").lowercased() {
-                    return result("failed", rogueReinstall)
+            if cid != active.cid && epoch > active.epoch {
+                let activeEcdsa = HybridSig.decodeKey(active.parentEcdsaPk)
+                let activeMl = HybridSig.decodeKey(active.parentMlDsaPk)
+                let sameParent = activeEcdsa != nil && activeMl != nil
+                    && active.parentPubFp.lowercased() == ((payload["parent_pub_fp"] as? String) ?? "").lowercased()
+                    && payloadParent == activeEcdsa && payloadMl == activeMl
+                let liveHop = ChainHop(cid: cid, epoch: epoch, prevCid: (payload["prev_cid"] as? String).flatMap { $0.isEmpty ? nil : $0 }, parentFp: ((payload["parent_pub_fp"] as? String) ?? "").lowercased(), parentEcdsa: payloadParent, parentMlDsa: payloadMl, message: message, envelope: envelope, domainOk: true)
+                if sameParent {
+                    // Same parent signed both and the live hybrid parent signature must verify: accept across skipped epochs.
+                    if !liveOk { return result("failed", "parent signature rejected") }
+                    // Opportunistic bounded prev_cid walk (evidence only; unreachable intermediates do not block the same parent).
+                    if liveHop.prevCid != active.cid {
+                        _ = walkPrevCidChain(live: liveHop, active: active, domain: domain, fetches: &fetches)
+                    }
+                } else {
+                    // Parent key changed: require the bounded prev_cid walk to reach active.cid with the rotation signed by the cached parent.
+                    let direct = liveHop.prevCid == active.cid
+                        && HybridSig.verifyCertbotHybrid(message: message, ecdsaSig: envelope["ecdsa_sig_b64"] as? String, mldsaSig: envelope["mldsa65_sig_b64"] as? String, sigAlg: envelope["sig_alg"] as? String, ecdsaPk: activeEcdsa, mldsaPk: activeMl)
+                    let chained = direct || walkPrevCidChain(live: liveHop, active: active, domain: domain, fetches: &fetches)
+                    if !chained { return result("failed", rogueReinstall) }
+                    rotationAuthorized = true
                 }
-                return result("failed", "IPFS anchor chain link (prev_cid) missing", issued: issued, expires: expires, epoch: epoch)
             }
         }
-        if let active, now <= active.expiresAt, active.parentPubFp.lowercased() != ((payload["parent_pub_fp"] as? String) ?? "").lowercased() {
-            let chain = (payload["prev_cid"] as? String) == active.cid && HybridSig.verifyCertbotHybrid(message: message, ecdsaSig: envelope["ecdsa_sig_b64"] as? String, mldsaSig: envelope["mldsa65_sig_b64"] as? String, sigAlg: envelope["sig_alg"] as? String, ecdsaPk: HybridSig.decodeKey(active.parentEcdsaPk), mldsaPk: HybridSig.decodeKey(active.parentMlDsaPk))
-            if !chain { return result("failed", rogueReinstall) }
-        } else if !liveOk {
+        if let active, now <= active.expiresAt, cid != active.cid, !rotationAuthorized,
+           active.parentPubFp.lowercased() != ((payload["parent_pub_fp"] as? String) ?? "").lowercased() {
+            return result("failed", rogueReinstall)
+        } else if !liveOk && !rotationAuthorized {
             return result("failed", "parent signature rejected")
         }
         let expiredAt = tombstone?.lastExpiredAt ?? ((cached != nil && now > cached!.expiresAt) ? cached!.expiresAt : nil)
@@ -553,6 +586,110 @@ enum IpfsLock {
         let prev = payload["prev_cid"] as? String
         let genesis = (prev == nil || prev?.isEmpty == true) ? "genesis" : "chain \(prev!)"
         return IpfsLockResult(enabled: true, outcome: "verified", cid: cid, epoch: epoch, issuedAt: issued, expiresAt: expires, gateway: gateway, genesis: genesis, reason: nil, fetches: fetches)
+    }
+
+    // Claim #4: bounded opportunistic prev_cid chain walk (max 16 hops)
+    static let maxPrevCidHops = 16
+
+    struct ChainHop {
+        var cid: String
+        var epoch: Int
+        var prevCid: String?
+        var parentFp: String
+        var parentEcdsa: Data
+        var parentMlDsa: Data
+        var message: Data
+        var envelope: [String: Any]
+        var domainOk: Bool
+    }
+
+    private static let chainGateways = [
+        "https://dweb.link/ipfs/",
+        "https://ipfs.io/ipfs/",
+        "https://gateway.pinata.cloud/ipfs/",
+    ]
+
+    private static func chainDomainMatches(_ payload: [String: Any], _ domain: String) -> Bool {
+        let visitedHost = domain.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        let anchorRoot = ((payload["domain"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        if visitedHost == anchorRoot { return true }
+        let signedSubs = (payload["subdomains"] as? [String]) ?? []
+        return signedSubs.contains { rawSub in
+            let sub = rawSub.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+            if sub.isEmpty { return false }
+            if sub == visitedHost { return true }
+            if sub.hasPrefix("*.") {
+                let suffix = String(sub.dropFirst(2))
+                if visitedHost.hasSuffix("." + suffix) && visitedHost.count > suffix.count + 1 {
+                    return !String(visitedHost.dropLast(suffix.count + 1)).contains(".")
+                }
+            }
+            return false
+        }
+    }
+
+    static func parseChainHop(cid: String, bytes: Data, domain: String) -> ChainHop? {
+        guard CidV1.matches(cid, content: bytes),
+              let text = String(data: bytes, encoding: .utf8), !text.hasSuffix("\n"), !text.hasSuffix("\r"),
+              let envelope = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+              CanonicalJson.encode(envelope) == text,
+              Set(envelope.keys) == Set(["ecdsa_sig_b64", "mldsa65_sig_b64", "payload", "sig_alg"]),
+              (envelope["sig_alg"] as? String) == HybridSig.certbotSigAlg,
+              let payload = envelope["payload"] as? [String: Any],
+              Set(payload.keys) == Set(["alg_suite", "child_pub_fp", "domain", "ep_sha3", "ep_v6_sha3", "epoch", "expires_at", "issued_at", "parent_mldsa65_pub_b64", "parent_pub_b64", "parent_pub_fp", "prev_cid", "private_ports_salted_hash", "protocol_version", "subdomains"]),
+              let parentEcdsa = HybridSig.decodeKey(payload["parent_pub_b64"] as? String), parentEcdsa.count == 33,
+              let parentMl = HybridSig.decodeKey(payload["parent_mldsa65_pub_b64"] as? String), parentMl.count == 1952
+        else { return nil }
+        let fp = ((payload["parent_pub_fp"] as? String) ?? "").lowercased()
+        guard parentFingerprint(parentEcdsa) == fp else { return nil }
+        let prevRaw = payload["prev_cid"] as? String
+        return ChainHop(cid: cid, epoch: Int(int64(payload["epoch"])), prevCid: (prevRaw?.isEmpty == false) ? prevRaw : nil, parentFp: fp, parentEcdsa: parentEcdsa, parentMlDsa: parentMl, message: Data(CanonicalJson.encode(payload).utf8), envelope: envelope, domainOk: chainDomainMatches(payload, domain))
+    }
+
+    private static func hopSignedBy(_ hop: ChainHop, ecdsa: Data?, mldsa: Data?) -> Bool {
+        HybridSig.verifyCertbotHybrid(message: hop.message, ecdsaSig: hop.envelope["ecdsa_sig_b64"] as? String, mldsaSig: hop.envelope["mldsa65_sig_b64"] as? String, sigAlg: hop.envelope["sig_alg"] as? String, ecdsaPk: ecdsa, mldsaPk: mldsa)
+    }
+
+    private static func sameParentKeys(_ hop: ChainHop, fp: String, ecdsa: Data?, mldsa: Data?) -> Bool {
+        guard let ecdsa, let mldsa else { return false }
+        return hop.parentFp == fp.lowercased() && hop.parentEcdsa == (Schnorr.compressed(ecdsa) ?? ecdsa) && hop.parentMlDsa == mldsa
+    }
+
+    /// Walks live.prev_cid backwards to `active.cid` (at most `maxPrevCidHops` fetched hops), verifying each
+    /// fetched hop's CID, envelope, domain, hybrid signature and strictly decreasing epoch. A hop whose parent
+    /// differs from the older hop it links to is a rotation and must be signed by that older parent. Returns true
+    /// only when the walk reaches active.cid and the link into the cached anchor is authorized by the cached parent.
+    static func walkPrevCidChain(live: ChainHop, active: AnchorCacheEntry, domain: String, fetches: inout Int) -> Bool {
+        let activeEcdsa = HybridSig.decodeKey(active.parentEcdsaPk)
+        let activeMl = HybridSig.decodeKey(active.parentMlDsaPk)
+        var newer = live
+        var seen: Set<String> = [live.cid]
+        for _ in 0..<maxPrevCidHops {
+            guard let prev = newer.prevCid, !seen.contains(prev) else { return false }
+            if prev == active.cid {
+                guard newer.epoch > active.epoch else { return false }
+                if sameParentKeys(newer, fp: active.parentPubFp, ecdsa: activeEcdsa, mldsa: activeMl) {
+                    return hopSignedBy(newer, ecdsa: newer.parentEcdsa, mldsa: newer.parentMlDsa)
+                }
+                // Rotation into the cached anchor must be signed by the cached parent.
+                return hopSignedBy(newer, ecdsa: activeEcdsa, mldsa: activeMl)
+            }
+            seen.insert(prev)
+            var bytes: Data?
+            for gateway in chainGateways {
+                fetches += 1
+                if let got = fetcher?(gateway + prev) ?? fetch(gateway + prev), !got.isEmpty { bytes = got; break }
+            }
+            guard let bytes, let older = parseChainHop(cid: prev, bytes: bytes, domain: domain), older.domainOk else { return false }
+            guard older.epoch < newer.epoch, older.epoch > active.epoch else { return false }
+            if sameParentKeys(newer, fp: older.parentFp, ecdsa: older.parentEcdsa, mldsa: older.parentMlDsa) {
+                guard hopSignedBy(newer, ecdsa: newer.parentEcdsa, mldsa: newer.parentMlDsa) else { return false }
+            } else {
+                guard hopSignedBy(newer, ecdsa: older.parentEcdsa, mldsa: older.parentMlDsa) else { return false }
+            }
+            newer = older
+        }
+        return false
     }
 
     private static func int64(_ value: Any?) -> Int64 {
