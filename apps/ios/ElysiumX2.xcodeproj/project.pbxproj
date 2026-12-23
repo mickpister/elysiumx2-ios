@@ -70,6 +70,9 @@
 		A100000000000000000000D5 /* DnisNetwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000D4 /* DnisNetwork.swift */; };
 		A100000000000000000000C6 /* CertbotWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B6 /* CertbotWire.swift */; };
 		A100000000000000000000C7 /* OrganicCrawler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B7 /* OrganicCrawler.swift */; };
+		A100000000000000000000E1 /* MetadataCorrelationEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000D1 /* MetadataCorrelationEngine.swift */; };
+		A100000000000000000000E2 /* PredictiveTextEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000D2 /* PredictiveTextEngine.swift */; };
+		A100000000000000000000E3 /* IncrementalIrIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000D3 /* IncrementalIrIndex.swift */; };
 		A10000000000000000000016 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000006 /* Assets.xcassets */; };
 		A10000000000000000000017 /* Resources in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000008 /* Resources */; };
 		A10000000000000000000021 /* Sources */ = {
