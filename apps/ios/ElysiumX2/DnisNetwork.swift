@@ -2266,6 +2266,36 @@ final class DnisOnboardingSession {
         return c
     }
 
+    struct PendingConfirmation: Equatable {
+        let action: String
+        let label: String?
+    }
+
+    struct PendingExternalPrompt: Equatable {
+        let origin: String
+        let action: String
+        let url: String
+    }
+
+    private var _pendingConfirmation: PendingConfirmation?
+    private var _pendingExternalPrompt: PendingExternalPrompt?
+
+    var pendingConfirmation: PendingConfirmation? {
+        get { mutex.lock(); defer { mutex.unlock() }; return _pendingConfirmation }
+        set { mutex.lock(); defer { mutex.unlock() }; _pendingConfirmation = newValue }
+    }
+
+    var pendingExternalPrompt: PendingExternalPrompt? {
+        get { mutex.lock(); defer { mutex.unlock() }; return _pendingExternalPrompt }
+        set { mutex.lock(); defer { mutex.unlock() }; _pendingExternalPrompt = newValue }
+    }
+
+    func requestExternalPrompt(origin: String, action: String, url: String) {
+        if DnisActionGuard.isExportAction(url) { return }
+        mutex.lock(); defer { mutex.unlock() }
+        _pendingExternalPrompt = PendingExternalPrompt(origin: origin, action: action, url: url)
+    }
+
     func resetWizard() {
         mutex.lock(); defer { mutex.unlock() }
         moduleChecks = Array(repeating: false, count: DnisWizard.modules.count)
@@ -2276,6 +2306,8 @@ final class DnisOnboardingSession {
         lastExportNote = nil
         latest = nil
         lastError = nil
+        _pendingConfirmation = nil
+        _pendingExternalPrompt = nil
     }
 
     var result: DnisOnboardingResult? {
@@ -2417,7 +2449,22 @@ final class DnisOnboardingSession {
             """
         }
         if let rejected = DnisActionGuard.lastRejected {
-            html += "<div class='card'><p style='color:#e5534b'><strong>DNIS action refused (\(e(rejected))).</strong> State-changing DNIS actions are accepted only from this internal page with its one-time action token.</p></div>"
+            html += "<div class='card'><p style='color:#e5534b'><strong>DNIS action refused (\(e(rejected))).</strong> State-changing DNIS actions are accepted only from this internal page with its session action token.</p></div>"
+        }
+        if let prompt = pendingExternalPrompt {
+            html += "<div class='card' id='dnis-external-prompt' style='border:2px solid #c47b00'><h3 style='color:#c47b00'>External website requested a DNIS action</h3><p>Website <code>\(e(prompt.origin))</code> asked to run DNIS action <strong>\(e(prompt.action))</strong>. Key export is never allowed from websites.</p><p><a href='\(wizardAct(actionToken, "action=approve-external"))'><strong>Allow</strong></a> · <a href='\(wizardAct(actionToken, "action=deny-external"))'>Cancel</a></p></div>"
+        }
+        if let conf = pendingConfirmation {
+            let currentId = result?.distributedId ?? "current identity"
+            let verb = conf.action == "reset" ? "reset and clear" : "replace"
+            let confirmQuery: String
+            if conf.action == "reset" {
+                confirmQuery = "action=reset&amp;confirmed=1"
+            } else {
+                let enc = (conf.label ?? "").addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? (conf.label ?? "")
+                confirmQuery = "register=1&amp;label=\(e(enc))&amp;confirmed=1"
+            }
+            html += "<div class='card' id='dnis-replace-confirm' style='border:2px solid #c62828'><h3 style='color:#e5534b'>Confirm replacing existing DNIS identity</h3><p>You already have an active DNIS identity (<code>\(e(currentId))</code>). Continuing will \(verb) your existing keys and credentials. Export your keys first if you want to keep a backup.</p>\(exportButtonsHtml(actionToken))<p><a href='\(wizardAct(actionToken, confirmQuery))'><strong>Confirm \(conf.action == "reset" ? "Reset Identity" : "Replace Identity")</strong></a> · <a href='\(wizardAct(actionToken, "action=cancel-confirm"))'>Cancel</a></p></div>"
         }
         html += preparationBannerHtml()
         let r = result
@@ -2551,7 +2598,21 @@ final class DnisOnboardingSession {
             }
             mutex.unlock()
         case "reset":
+            if result != nil && v("confirmed") != "1" {
+                pendingConfirmation = PendingConfirmation(action: "reset", label: nil)
+                return
+            }
             resetWizard()
+        case "cancel-confirm":
+            pendingConfirmation = nil
+        case "approve-external":
+            let prompt = pendingExternalPrompt
+            pendingExternalPrompt = nil
+            if let prompt, !DnisActionGuard.isExportAction(prompt.url) {
+                handle(url: prompt.url)
+            }
+        case "deny-external":
+            pendingExternalPrompt = nil
         default:
             break
         }
@@ -2566,8 +2627,15 @@ final class DnisOnboardingSession {
         if let rc = v("reconnect") { DnisDaemonController.shared.resume(onlinePeerCount: rc == "peers" ? 3 : 0) }
         if let f = v("flavor") { selectFlavor(f.lowercased()) }
         if let t = v("tier"), let n = Int(t) { selectTier(n) }
-        if v("register") == "1", let label = v("label"), !label.isEmpty { register(label: label) }
-        // Wizard overhaul actions (already authorized by the T11 one-time token guard before handle() runs).
+        if v("register") == "1", let label = v("label"), !label.isEmpty {
+            if result != nil && v("confirmed") != "1" {
+                pendingConfirmation = PendingConfirmation(action: "register", label: label)
+            } else {
+                pendingConfirmation = nil
+                register(label: label)
+            }
+        }
+        // Wizard overhaul actions (already authorized by the T11 session token guard before handle() runs).
         if let a = v("action") { handleWizardAction(a, v) }
         if let cert = v("cert"), let decoded = cert.removingPercentEncoding { DnisCertificateStore.shared.importCertificate(jsonText: decoded) }
     }
@@ -2609,6 +2677,15 @@ enum DnisActionGuard {
     struct Decision: Equatable {
         let allowed: Bool
         let reason: String?
+        let needsPrompt: Bool
+        let requestingOrigin: String?
+
+        init(allowed: Bool, reason: String?, needsPrompt: Bool = false, requestingOrigin: String? = nil) {
+            self.allowed = allowed
+            self.reason = reason
+            self.needsPrompt = needsPrompt
+            self.requestingOrigin = requestingOrigin
+        }
     }
 
     struct Source {
@@ -2632,7 +2709,7 @@ enum DnisActionGuard {
             .replacingOccurrences(of: "=", with: "")
     }
 
-    /// Current token, embedded only into the rendered internal elysium://dnis page.
+    /// Current browser-session token, embedded only into the rendered internal elysium://dnis page.
     static func token() -> String {
         mutex.lock(); defer { mutex.unlock() }
         return current
@@ -2661,6 +2738,25 @@ enum DnisActionGuard {
         isDnisUrl(url) && queryItems(url).contains { actionNames.contains($0.name.lowercased()) }
     }
 
+    static func actionSummary(_ url: String) -> String {
+        let items = queryItems(url)
+        if let a = items.first(where: { $0.name.lowercased() == "action" })?.value, !a.isEmpty {
+            return a.lowercased()
+        }
+        for item in items {
+            let n = item.name.lowercased()
+            if actionNames.contains(n) { return n }
+        }
+        return "unknown"
+    }
+
+    static func isExportAction(_ url: String) -> Bool {
+        let lower = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains("dnis-export") { return true }
+        let act = actionSummary(url)
+        return act == "export" || act == "copy-script"
+    }
+
     static func actionToken(_ url: String) -> String? {
         queryItems(url).first(where: { $0.name == "token" })?.value.flatMap { $0.isEmpty ? nil : $0 }
     }
@@ -2678,6 +2774,14 @@ enum DnisActionGuard {
         return host != "elysium.local" && !host.hasPrefix("elysium.local:")
     }
 
+    private static func originOf(_ raw: String?) -> String {
+        guard let raw, let comps = URLComponents(string: raw), let scheme = comps.scheme, let host = comps.host else {
+            return raw ?? "external website"
+        }
+        if let port = comps.port { return "\(scheme.lowercased())://\(host.lowercased()):\(port)" }
+        return "\(scheme.lowercased())://\(host.lowercased())"
+    }
+
     private static func matches(_ candidate: String) -> Bool {
         let a = [UInt8](VaultCrypto.sha3_256(Data(candidate.utf8)))
         let b = [UInt8](VaultCrypto.sha3_256(Data(token().utf8)))
@@ -2686,16 +2790,25 @@ enum DnisActionGuard {
         return diff == 0
     }
 
-    /// On success the token is consumed and rotated, so replaying the same URL is rejected. On failure nothing is rotated.
+    /// Checks a state-changing DNIS action. Keeps the session token stable across clicks (so Back
+    /// and multiple views keep working). Blocks hidden/embedded loads and external key export outright;
+    /// requests an explicit Allow prompt for visible top-level external website requests.
     static func authorize(_ url: String, source: Source) -> Decision {
         if !source.isMainFrame { return Decision(allowed: false, reason: "embedded-content") }
-        if !source.userInitiated {
-            if isExternalWebUrl(source.initiatorUrl) { return Decision(allowed: false, reason: "external-initiator") }
-            if isExternalWebUrl(source.referrer) { return Decision(allowed: false, reason: "external-referrer") }
+        let externalUrl: String? = if !source.userInitiated {
+            if isExternalWebUrl(source.initiatorUrl) { source.initiatorUrl }
+            else if isExternalWebUrl(source.referrer) { source.referrer }
+            else { nil }
+        } else { nil }
+        if let externalUrl {
+            let origin = originOf(externalUrl)
+            if isExportAction(url) {
+                return Decision(allowed: false, reason: "external-export-blocked", needsPrompt: false, requestingOrigin: origin)
+            }
+            return Decision(allowed: false, reason: "external-prompt", needsPrompt: true, requestingOrigin: origin)
         }
         guard let candidate = actionToken(url) else { return Decision(allowed: false, reason: "missing-token") }
         if !matches(candidate) { return Decision(allowed: false, reason: "invalid-token") }
-        rotate()
         return Decision(allowed: true, reason: nil)
     }
 
@@ -2704,8 +2817,19 @@ enum DnisActionGuard {
     static func applyIfAuthorized(_ url: String, source: Source) -> Decision? {
         guard isActionUrl(url) else { return nil }
         let decision = authorize(url, source: source)
-        if decision.allowed { DnisOnboardingSession.shared.handle(url: url) }
-        lastRejected = decision.allowed ? nil : decision.reason
+        if decision.allowed {
+            DnisOnboardingSession.shared.handle(url: url)
+            lastRejected = nil
+        } else if decision.needsPrompt {
+            DnisOnboardingSession.shared.requestExternalPrompt(
+                origin: decision.requestingOrigin ?? "external website",
+                action: actionSummary(url),
+                url: url
+            )
+            lastRejected = nil
+        } else {
+            lastRejected = decision.reason
+        }
         return decision
     }
 }
