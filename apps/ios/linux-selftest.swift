@@ -630,6 +630,31 @@ enum LinuxSelfTest {
                 reset()
                 r = verify("a1_alt", parent: "A", serve: [])
                 check("Claim #4 same-epoch equivocation rejected", r.outcome == "failed" && (r.reason ?? "").contains("equivocation"))
+
+                // T5: the website well-known path answers every request with the CURRENT anchor.
+                reset()
+                var t5OriginHits = 0
+                let a3Bytes = store[cidOf["a3"]!]!
+                let b3Bytes = store[cidOf["b3_chain"]!]!
+                // The origin always serves whichever live anchor is being verified.
+                var t5Live = "a3"
+                IpfsLock.fetcher = { url in
+                    if url.hasSuffix("/ipfs/" + cidOf["a3"]!) { return a3Bytes }
+                    if url.hasSuffix("/ipfs/" + cidOf["b3_chain"]!) { return b3Bytes }
+                    // Seeding the cached epoch 1 anchor must still succeed under the T5 fetcher.
+                    if url.hasSuffix("/ipfs/" + cidOf["a1"]!) { return store[cidOf["a1"]!] }
+                    if url.hasSuffix("/.well-known/elysiumx2-anchor") {
+                        t5OriginHits += 1
+                        return t5Live == "a3" ? a3Bytes : b3Bytes
+                    }
+                    return nil
+                }
+                r = verify("a3", parent: "A", serve: [])
+                check("T5 epoch 1 -> 3 same parent passes when website returns current anchor for older CIDs", r.outcome == "verified" && AnchorCache.get(domain)?.epoch == 3 && t5OriginHits > 0)
+                reset()
+                t5Live = "b3_chain"
+                r = verify("b3_chain", parent: "B", serve: [])
+                check("T5 epoch 1 -> 3 changed parent fails when website returns current anchor for older CIDs", r.outcome == "failed" && (r.reason ?? "").contains(rogueReinstall) && AnchorCache.get(domain)?.epoch == 1)
                 IpfsLock.fetcher = nil
                 IpfsLock.nowSeconds = nil
                 AnchorCache.configureStorage(nil)
@@ -827,6 +852,46 @@ enum LinuxSelfTest {
                 check("DNIS ZK-TLS fixture present", false)
             }
         }
+
+        // T11: DNIS one-time action token + initiator checks (parity with macOS / Windows)
+        do {
+            DnisDaemonController.shared.setEnabled(false)
+            DnisActionGuard.rotate()
+            DnisActionGuard.lastRejected = nil
+            let internalSrc = DnisActionGuard.Source(isMainFrame: true, initiatorUrl: "elysium://dnis")
+            let page = DnisOnboardingSession.shared.renderHtml(currentAddress: nil)
+            check("T11 internal elysium://dnis page embeds the current one-time action token", page.contains("token=\(DnisActionGuard.token())") && !page.contains("href='elysium://dnis?daemon="))
+            check("T11 plain elysium://dnis view is not a state-changing action", !DnisActionGuard.isActionUrl("elysium://dnis") && DnisActionGuard.applyIfAuthorized("elysium://dnis", source: DnisActionGuard.Source(initiatorUrl: "https://evil.example/")) == nil)
+            var tok = DnisActionGuard.token()
+            let missing = DnisActionGuard.applyIfAuthorized("elysium://dnis?daemon=on", source: internalSrc)
+            check("T11 missing token rejected with zero state change", missing?.allowed == false && missing?.reason == "missing-token" && !DnisDaemonController.shared.enabled && DnisActionGuard.token() == tok)
+            let invalid = DnisActionGuard.applyIfAuthorized("elysium://dnis?token=bogus&daemon=on", source: internalSrc)
+            check("T11 invalid token rejected with zero state change", invalid?.allowed == false && invalid?.reason == "invalid-token" && !DnisDaemonController.shared.enabled && DnisActionGuard.token() == tok)
+            let external = DnisActionGuard.applyIfAuthorized("elysium://dnis?token=\(tok)&daemon=on", source: DnisActionGuard.Source(initiatorUrl: "https://evil.example/page"))
+            let externalHttp = DnisActionGuard.applyIfAuthorized("elysium://dnis?token=\(tok)&daemon=on", source: DnisActionGuard.Source(initiatorUrl: "elysiumhttps://evil.example/"))
+            let externalRef = DnisActionGuard.applyIfAuthorized("elysium://dnis?token=\(tok)&daemon=on", source: DnisActionGuard.Source(referrer: "http://evil.example/"))
+            check("T11 external http(s) origin / referrer rejected with zero state change", external?.reason == "external-initiator" && externalHttp?.reason == "external-initiator" && externalRef?.reason == "external-referrer" && !DnisDaemonController.shared.enabled && DnisActionGuard.token() == tok)
+            let embedded = DnisActionGuard.applyIfAuthorized("elysium://dnis?token=\(tok)&daemon=on", source: DnisActionGuard.Source(isMainFrame: false, initiatorUrl: "elysium://dnis"))
+            check("T11 embedded / subresource request rejected with zero state change", embedded?.reason == "embedded-content" && !DnisDaemonController.shared.enabled && DnisActionGuard.token() == tok)
+            let usedUrl = "elysium://dnis?token=\(tok)&daemon=on"
+            let ok = DnisActionGuard.applyIfAuthorized(usedUrl, source: DnisActionGuard.Source(initiatorUrl: "https://elysium.local/"))
+            check("T11 valid token from internal elysium://dnis page succeeds and rotates token", ok?.allowed == true && DnisDaemonController.shared.enabled && DnisActionGuard.token() != tok && DnisActionGuard.lastRejected == nil)
+            tok = DnisActionGuard.token()
+            let replay = DnisActionGuard.applyIfAuthorized(usedUrl.replacingOccurrences(of: "daemon=on", with: "daemon=off"), source: internalSrc)
+            check("T11 replay of used token rejected with zero state change", replay?.allowed == false && replay?.reason == "invalid-token" && DnisDaemonController.shared.enabled && DnisActionGuard.token() == tok)
+            DnisDaemonController.shared.setEnabled(false)
+            DnisActionGuard.lastRejected = nil
+        }
+
+        // T10 parity: cookie handling source checks (BrowserView / OriginClient are WebKit-only)
+        if let bv = try? String(contentsOfFile: "apps/ios/ElysiumX2/BrowserView.swift", encoding: .utf8),
+           let oc = try? String(contentsOfFile: "apps/ios/ElysiumX2/OriginClient.swift", encoding: .utf8) {
+            check("T10 iOS sweepCookies only removes PQC-wrapped origin cookies", bv.contains("guard WrapRuntime.isPqcWrappedOrigin(host) else { continue }"))
+            check("T10 iOS POST form navigation keeps method and body", bv.contains("loadRemote(cleaned, method: navMethod, body: navBody"))
+            check("T10 iOS ordinary sites keep script-set cookies and send stored cookies", oc.contains("if (wrappedHost()) desc.set.call(document, 'elysium_cleared=; Max-Age=0');") && oc.contains("WrapRuntime.ordinaryCookieHeader(host: host) ?? incomingCookie"))
+            check("T11 iOS DNIS navigation passes initiator and frame to the action guard", bv.contains("DnisActionGuard.applyIfAuthorized(url, source: dnisPendingSource)"))
+        }
+        check("T10 iOS wrapped-origin classification defaults to ordinary", !WrapRuntime.isPqcWrappedOrigin("ordinary.example"))
 
         if failed > 0 {
             fputs("\(failed) checks failed\n", stderr)

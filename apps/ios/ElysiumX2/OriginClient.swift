@@ -199,12 +199,19 @@ final class OriginClient: NSObject, URLSessionDataDelegate, URLSessionTaskDelega
         request.httpMethod = method
         request.httpBody = (method == "GET" || method == "HEAD") ? nil : body
         let clean = Self.sanitize(headers, requestURL: url.absoluteString, pageURL: pageURL)
+        var incomingCookie: String?
         for (key, value) in clean {
             let lower = key.lowercased()
+            if lower == "cookie" { incomingCookie = value }
             if lower == "host" || lower == "accept-encoding" || lower == "cookie" { continue }
             request.setValue(value, forHTTPHeaderField: key)
         }
-        if let cookie = model.pqc.recallCookies(host: host) {
+        if WrapRuntime.isPqcWrappedOrigin(host) {
+            if let cookie = model.pqc.recallCookies(host: host) {
+                request.setValue(cookie, forHTTPHeaderField: "Cookie")
+            }
+        } else if let cookie = WrapRuntime.ordinaryCookieHeader(host: host) ?? incomingCookie, !cookie.isEmpty {
+            // T10: ordinary sites send their normal cookies, including on POST form submissions.
             request.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
         var task: URLSessionDataTask!
@@ -237,6 +244,9 @@ final class OriginClient: NSObject, URLSessionDataDelegate, URLSessionTaskDelega
                     return
                 }
                 self.sealResponseCookies(http, host: host, model: model)
+                WrapRuntime.rememberOrdinaryCookies(host: host, response: http)
+            } else {
+                WrapRuntime.rememberOrdinaryCookies(host: host, response: http)
             }
             var out: [String: String] = [:]
             for (key, value) in http.allHeaderFields {
@@ -554,6 +564,9 @@ enum OriginRewrite {
     (function(){
       if (window.__elysiumCookieBridge) return;
       window.__elysiumCookieBridge = true;
+      function wrappedHost() {
+        try { return window.__elysiumWrappedHost === true; } catch (e) { return false; }
+      }
       function rewrite(url) {
         try {
           var u = new URL(url, location.href);
@@ -581,7 +594,9 @@ enum OriginRewrite {
             get: function() { return desc.get.call(document); },
             set: function(value) {
               try { webkit.messageHandlers.elysiumCookie.postMessage(String(value)); } catch (e) {}
-              desc.set.call(document, 'elysium_cleared=; Max-Age=0');
+              // T10: only PQC-wrapped origins move script-set cookies out of the WebKit store.
+              if (wrappedHost()) desc.set.call(document, 'elysium_cleared=; Max-Age=0');
+              else desc.set.call(document, value);
             }
           });
         }

@@ -2283,7 +2283,7 @@ final class DnisOnboardingSession {
     }
 
     /// HTML body for elysium://dnis (GUI toggle + 6 guided steps).
-    func renderHtml(currentAddress: String?) -> String {
+    func renderHtml(currentAddress: String?, actionToken: String = DnisActionGuard.token()) -> String {
         let e = DnisOnboardingSession.escapeHtml
         let daemon = DnisDaemonController.shared
         let confirm = daemon.confirmation()
@@ -2303,14 +2303,17 @@ final class DnisOnboardingSession {
             <p>State: <strong style="color:\(pad.lockState)">\(pad.lockState.uppercased())</strong> — \(e(pad.reason))</p></div>
             """
         }
+        if let rejected = DnisActionGuard.lastRejected {
+            html += "<div class='card'><p style='color:#e5534b'><strong>DNIS action refused (\(e(rejected))).</strong> State-changing DNIS actions are accepted only from this internal page with its one-time action token.</p></div>"
+        }
         let r = result
         html += """
         <div class="card">
           <h3>Step 1 · Optional DNIS Daemon Toggle</h3>
           <p>Daemon: <strong>\(daemon.enabled ? "ON" : "OFF (default)")</strong> · Reconnect state: <strong>\(e(daemon.reconnectState))</strong></p>
           <p class="muted">\(e(confirm.message))</p>
-          <p>\(daemon.enabled ? "<a href='elysium://dnis?daemon=off'>Turn DNIS daemon OFF</a>" : "<a href='elysium://dnis?daemon=on'>Turn DNIS daemon ON</a>")
-             \(daemon.enabled ? " · <a href='elysium://dnis?reconnect=peers'>Resume (peers online)</a> · <a href='elysium://dnis?reconnect=solo'>Resume (solo)</a> · <a href='elysium://dnis?offline=1'>Simulate idle/offline</a>" : "")</p>
+          <p>\(daemon.enabled ? "<a href='elysium://dnis?token=\(DnisOnboardingSession.escapeHtml(actionToken))&daemon=off'>Turn DNIS daemon OFF</a>" : "<a href='elysium://dnis?token=\(DnisOnboardingSession.escapeHtml(actionToken))&daemon=on'>Turn DNIS daemon ON</a>")
+             \(daemon.enabled ? " · <a href='elysium://dnis?token=\(DnisOnboardingSession.escapeHtml(actionToken))&reconnect=peers'>Resume (peers online)</a> · <a href='elysium://dnis?token=\(DnisOnboardingSession.escapeHtml(actionToken))&reconnect=solo'>Resume (solo)</a> · <a href='elysium://dnis?token=\(DnisOnboardingSession.escapeHtml(actionToken))&offline=1'>Simulate idle/offline</a>" : "")</p>
         """
         if let a = daemon.lastAudit, daemon.enabled {
             html += "<pre>state history: \(e(a.stateHistory.joined(separator: " → ")))\nsockets opened before local validation: \(a.socketsOpenedBeforeValidation)\nclearnet probes: \(a.clearnetProbesAttempted) · clearnet fallback: \(a.clearnetFallbackUsed)\nfresh ephemeral garlic hops: \(a.freshHopIds.count)\nbackoff: \(a.backoffMs) ms\n\(e(a.reason))</pre>"
@@ -2321,6 +2324,7 @@ final class DnisOnboardingSession {
         <div class="card">
           <h3>Step 2 &amp; 3 · Network-Wide Token + Cryptographic DNIS Name</h3>
           <form action="elysium://dnis" method="get">
+            <input type="hidden" name="token" value="\(DnisOnboardingSession.escapeHtml(actionToken))">
             <input type="hidden" name="register" value="1">
             <input name="label" placeholder="Choose a label, e.g. johnsmith" maxlength="32" style="padding:8px;min-width:220px">
             <button type="submit" style="padding:8px 14px">Issue token &amp; register name</button>
@@ -2352,7 +2356,7 @@ final class DnisOnboardingSession {
               <p>Tier:
             """
             for t in DnisOnboarding.tierSizes {
-                html += " <a href='elysium://dnis?tier=\(t)'>\(t == c.nameCard.tierMb ? "<strong>[\(t) MB]</strong>" : "\(t) MB")</a>"
+                html += " <a href='elysium://dnis?token=\(DnisOnboardingSession.escapeHtml(actionToken))&tier=\(t)'>\(t == c.nameCard.tierMb ? "<strong>[\(t) MB]</strong>" : "\(t) MB")</a>"
             }
             html += """
               </p>
@@ -2368,7 +2372,7 @@ final class DnisOnboardingSession {
               <p>
             """
             for f in DnisOnboarding.flavorAliases {
-                html += " <a href='elysium://dnis?flavor=\(f)'>\(f == r.flavorAlias ? "<strong>[\(f)]</strong>" : f)</a>"
+                html += " <a href='elysium://dnis?token=\(DnisOnboardingSession.escapeHtml(actionToken))&flavor=\(f)'>\(f == r.flavorAlias ? "<strong>[\(f)]</strong>" : f)</a>"
             }
             html += """
               </p>
@@ -2419,5 +2423,114 @@ enum DnisSiteRenderer {
         }
         body += "</div>"
         return ("DNIS · \(parsed.canonical)", body)
+    }
+}
+
+/// T11: state-changing DNIS actions (elysium://dnis?daemon=..., register=1, ...) are accepted only when they
+/// carry the one-time action token embedded into the internal elysium://dnis page render, and only when the
+/// request is a top-level navigation that was not initiated by an external http(s) page or by embedded
+/// / subresource content. Mirrors the macOS / Windows DnisActionTokenGuard.
+enum DnisActionGuard {
+    struct Decision: Equatable {
+        let allowed: Bool
+        let reason: String?
+    }
+
+    struct Source {
+        var isMainFrame: Bool = true
+        /// URL of the page / origin that initiated the navigation (nil when unknown).
+        var initiatorUrl: String? = nil
+        var referrer: String? = nil
+        /// True for omnibox / menu / native UI navigation, which is never initiated by a web page.
+        var userInitiated: Bool = false
+    }
+
+    private static let mutex = NSLock()
+    private static var current = newToken()
+    /// Reason the last DNIS action was refused (nil when the last action was accepted).
+    static var lastRejected: String?
+
+    private static func newToken() -> String {
+        VaultCrypto.random(32).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    /// Current token, embedded only into the rendered internal elysium://dnis page.
+    static func token() -> String {
+        mutex.lock(); defer { mutex.unlock() }
+        return current
+    }
+
+    @discardableResult
+    static func rotate() -> String {
+        mutex.lock(); defer { mutex.unlock() }
+        current = newToken()
+        return current
+    }
+
+    private static let actionNames: Set<String> = ["daemon", "offline", "reconnect", "flavor", "tier", "register", "cert"]
+
+    private static func queryItems(_ url: String) -> [URLQueryItem] {
+        URLComponents(string: url)?.queryItems ?? []
+    }
+
+    static func isDnisUrl(_ url: String) -> Bool {
+        let lower = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "elysium://dnis" || lower.hasPrefix("elysium://dnis?") || lower.hasPrefix("elysium://dnis/") || lower.hasPrefix("elysium://dnis#")
+    }
+
+    /// True for elysium://dnis URLs that request a state-changing action.
+    static func isActionUrl(_ url: String) -> Bool {
+        isDnisUrl(url) && queryItems(url).contains { actionNames.contains($0.name.lowercased()) }
+    }
+
+    static func actionToken(_ url: String) -> String? {
+        queryItems(url).first(where: { $0.name == "token" })?.value.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    static func isExternalWebUrl(_ raw: String?) -> Bool {
+        guard let v = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return false }
+        guard v.hasPrefix("http://") || v.hasPrefix("https://") || v.hasPrefix("elysiumhttp://") || v.hasPrefix("elysiumhttps://") else { return false }
+        var rest = String(v[v.range(of: "://")!.upperBound...])
+        for sep in ["/", "?", "#"] {
+            if let i = rest.firstIndex(of: Character(sep)) { rest = String(rest[..<i]) }
+        }
+        if let at = rest.lastIndex(of: "@") { rest = String(rest[rest.index(after: at)...]) }
+        let host = rest
+        // Internal pages are rendered with the https://elysium.local/ base URL.
+        return host != "elysium.local" && !host.hasPrefix("elysium.local:")
+    }
+
+    private static func matches(_ candidate: String) -> Bool {
+        let a = [UInt8](VaultCrypto.sha3_256(Data(candidate.utf8)))
+        let b = [UInt8](VaultCrypto.sha3_256(Data(token().utf8)))
+        var diff: UInt8 = 0
+        for i in 0..<a.count { diff |= a[i] ^ b[i] }
+        return diff == 0
+    }
+
+    /// On success the token is consumed and rotated, so replaying the same URL is rejected. On failure nothing is rotated.
+    static func authorize(_ url: String, source: Source) -> Decision {
+        if !source.isMainFrame { return Decision(allowed: false, reason: "embedded-content") }
+        if !source.userInitiated {
+            if isExternalWebUrl(source.initiatorUrl) { return Decision(allowed: false, reason: "external-initiator") }
+            if isExternalWebUrl(source.referrer) { return Decision(allowed: false, reason: "external-referrer") }
+        }
+        guard let candidate = actionToken(url) else { return Decision(allowed: false, reason: "missing-token") }
+        if !matches(candidate) { return Decision(allowed: false, reason: "invalid-token") }
+        rotate()
+        return Decision(allowed: true, reason: nil)
+    }
+
+    /// Applies the action only when authorized. Returns nil when the URL carries no state-changing action.
+    @discardableResult
+    static func applyIfAuthorized(_ url: String, source: Source) -> Decision? {
+        guard isActionUrl(url) else { return nil }
+        let decision = authorize(url, source: source)
+        if decision.allowed { DnisOnboardingSession.shared.handle(url: url) }
+        lastRejected = decision.allowed ? nil : decision.reason
+        return decision
     }
 }

@@ -561,13 +561,13 @@ enum IpfsLock {
                     if !liveOk { return result("failed", "parent signature rejected") }
                     // Opportunistic bounded prev_cid walk (evidence only; unreachable intermediates do not block the same parent).
                     if liveHop.prevCid != active.cid {
-                        _ = walkPrevCidChain(live: liveHop, active: active, domain: domain, fetches: &fetches)
+                        _ = walkPrevCidChain(live: liveHop, active: active, domain: domain, port: port, fetches: &fetches)
                     }
                 } else {
                     // Parent key changed: require the bounded prev_cid walk to reach active.cid with the rotation signed by the cached parent.
                     let direct = liveHop.prevCid == active.cid
                         && HybridSig.verifyCertbotHybrid(message: message, ecdsaSig: envelope["ecdsa_sig_b64"] as? String, mldsaSig: envelope["mldsa65_sig_b64"] as? String, sigAlg: envelope["sig_alg"] as? String, ecdsaPk: activeEcdsa, mldsaPk: activeMl)
-                    let chained = direct || walkPrevCidChain(live: liveHop, active: active, domain: domain, fetches: &fetches)
+                    let chained = direct || walkPrevCidChain(live: liveHop, active: active, domain: domain, port: port, fetches: &fetches)
                     if !chained { return result("failed", rogueReinstall) }
                     rotationAuthorized = true
                 }
@@ -659,7 +659,7 @@ enum IpfsLock {
     /// fetched hop's CID, envelope, domain, hybrid signature and strictly decreasing epoch. A hop whose parent
     /// differs from the older hop it links to is a rotation and must be signed by that older parent. Returns true
     /// only when the walk reaches active.cid and the link into the cached anchor is authorized by the cached parent.
-    static func walkPrevCidChain(live: ChainHop, active: AnchorCacheEntry, domain: String, fetches: inout Int) -> Bool {
+    static func walkPrevCidChain(live: ChainHop, active: AnchorCacheEntry, domain: String, port: Int = 443, fetches: inout Int) -> Bool {
         let activeEcdsa = HybridSig.decodeKey(active.parentEcdsaPk)
         let activeMl = HybridSig.decodeKey(active.parentMlDsaPk)
         var newer = live
@@ -676,9 +676,12 @@ enum IpfsLock {
             }
             seen.insert(prev)
             var bytes: Data?
-            for gateway in chainGateways {
+            // T5 parity: accept a reply only when it matches the requested older CID (a gateway or the
+            // origin well-known path may answer with the CURRENT anchor); otherwise try the next source.
+            let originHost = port != 443 ? "\(domain):\(port)" : domain
+            for url in chainGateways.map({ $0 + prev }) + ["https://\(originHost)/.well-known/elysiumx2-anchor"] {
                 fetches += 1
-                if let got = fetcher?(gateway + prev) ?? fetch(gateway + prev), !got.isEmpty { bytes = got; break }
+                if let got = fetcher?(url) ?? fetch(url), !got.isEmpty, CidV1.matches(prev, content: got) { bytes = got; break }
             }
             guard let bytes, let older = parseChainHop(cid: prev, bytes: bytes, domain: domain), older.domainOk else { return false }
             guard older.epoch < newer.epoch, older.epoch > active.epoch else { return false }

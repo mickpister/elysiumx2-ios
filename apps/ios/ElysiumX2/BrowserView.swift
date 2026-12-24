@@ -897,6 +897,8 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
     private var suppressNextPredictionRefresh = false
     @Published var lock = LockInspection(mode: "UNIDIRECTIONAL", lock: "none", fingerprint: "", tlsVersion: "", layer: "", warning: nil, wrapperRepo: nil, title: "", suite: nil, endToEnd: false)
     var pageURL = "elysium://newtab"
+    /// T11: initiator of the DNIS navigation currently being opened (defaults to native UI).
+    var dnisPendingSource = DnisActionGuard.Source(userInitiated: true)
 
     override init() {
         let config = WKWebViewConfiguration()
@@ -1119,14 +1121,25 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
         openInternal(makeSearchURL(query: query, tab: tab, page: page))
     }
 
-    func loadRemote(_ url: URL) {
+    func loadRemote(_ url: URL, method: String = "GET", body: Data? = nil, contentType: String? = nil) {
         searchGeneration += 1
         isSearching = false
         isSearchView = false
         if let host = url.host { dns.lookup(host) { _ in } }
         guard let proxied = OriginRewrite.proxied(url) else { return }
-        webView.load(URLRequest(url: proxied))
+        var request = URLRequest(url: proxied)
+        // T10: keep POST form submissions as POST (with their body) through the origin scheme handler.
+        if method.uppercased() != "GET" {
+            request.httpMethod = method.uppercased()
+            request.httpBody = body
+            if let contentType { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
+        }
+        webView.load(request)
     }
+
+    /// T10: status line for PQC-wrapped sites about POST form submissions.
+    static let wrappedPostNotice = "POST form submissions on this PQC-wrapped site go through the origin scheme handler and the PQC tunnel with the site's sealed cookies."
+    var lastPostHost: String?
 
     func openGopher(_ rawURL: String) {
         searchGeneration += 1
@@ -1196,7 +1209,8 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
         lock = inspection
     }
 
-    func openInternal(_ url: String) {
+    func openInternal(_ url: String, dnisSource: DnisActionGuard.Source = DnisActionGuard.Source(userInitiated: true)) {
+        dnisPendingSource = dnisSource
         if url.hasPrefix("elysium://theme") {
             let mode = URLComponents(string: url)?.queryItems?.first(where: { $0.name == "mode" })?.value ?? "dark"
             setDarkMode(mode.lowercased() != "light")
@@ -1306,10 +1320,13 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
         lock = WrapRuntime.inspection(host: host, fingerprint: fingerprint, tlsVersion: pqc.tlsVersion(for: host) ?? "", failed: pqc.isFailed(host))
     }
 
+    /// T10 parity: only cookies of PQC-wrapped origins are sealed into the Tier-2 vault and removed from the
+    /// WebKit store. Ordinary sites keep their cookies in WebKit's normal store so logins, carts and forms work.
     func sweepCookies() {
         webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
             for cookie in cookies {
                 let host = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                guard WrapRuntime.isPqcWrappedOrigin(host) else { continue }
                 if self.pqc.hasSession(host) {
                     self.pqc.sealCookie(host: host, name: cookie.name, value: cookie.value)
                 }
@@ -1363,6 +1380,17 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
             }
             if url.scheme == "elysium" {
                 decisionHandler(.cancel)
+                if DnisActionGuard.isDnisUrl(url.absoluteString) {
+                    // T11: page-initiated DNIS navigation; state-changing actions need the internal one-time token.
+                    let sourceOrigin = navigationAction.sourceFrame.securityOrigin
+                    let sourceUrl = sourceOrigin.host.isEmpty ? nil : "\(sourceOrigin.protocol)://\(sourceOrigin.host)"
+                    openInternal(url.absoluteString, dnisSource: DnisActionGuard.Source(
+                        isMainFrame: navigationAction.targetFrame?.isMainFrame ?? false,
+                        initiatorUrl: sourceUrl ?? pageURL,
+                        referrer: navigationAction.request.value(forHTTPHeaderField: "Referer")
+                    ))
+                    return
+                }
                 openInternal(url.absoluteString)
                 return
             }
@@ -1395,7 +1423,22 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
                         self.core.recordClick(url: clickedStr, isPrivate: false)
                     }
                 }
-                loadRemote(cleaned)
+                let navMethod = (navigationAction.request.httpMethod ?? "GET").uppercased()
+                var navBody = navigationAction.request.httpBody
+                if navBody == nil, navMethod != "GET", let stream = navigationAction.request.httpBodyStream {
+                    stream.open()
+                    var data = Data()
+                    var buffer = [UInt8](repeating: 0, count: 16_384)
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buffer, maxLength: buffer.count)
+                        if n <= 0 { break }
+                        data.append(buffer, count: n)
+                    }
+                    stream.close()
+                    navBody = data
+                }
+                if navMethod == "POST", let h = cleaned.host?.lowercased(), WrapRuntime.isPqcWrappedOrigin(h) { lastPostHost = h }
+                loadRemote(cleaned, method: navMethod, body: navBody, contentType: navigationAction.request.value(forHTTPHeaderField: "Content-Type"))
                 return
             }
         }
@@ -1437,6 +1480,9 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
                 omnibox = shown
                 refreshLock(shown)
                 sweepCookies()
+                // T10: tell the cookie bridge whether this origin is PQC-wrapped.
+                let wrappedFlag = WrapRuntime.isPqcWrappedOrigin(URL(string: shown)?.host?.lowercased() ?? "")
+                webView.evaluateJavaScript("window.__elysiumWrappedHost = \(wrappedFlag);", completionHandler: nil)
                 // Passive indexing of visited non-private pages into persistent local Organic index
                 let js = "(function(){var t=document.title||'';var b=(document.body&&document.body.innerText)?document.body.innerText.slice(0,5000):'';var ls=[];var as=document.querySelectorAll('a[href]');for(var i=0;i<as.length&&ls.length<30;i++){if(as[i].href)ls.push(as[i].href);}return JSON.stringify({title:t,text:b,links:ls});})()"
                 webView.evaluateJavaScript(js) { [weak self] result, _ in
@@ -1630,9 +1676,11 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
             return page("PQC Security & Lock", renderPqcSecurity())
         }
         if url.contains("elysium://dnis") {
-            DnisOnboardingSession.shared.handle(url: url)
+            // T11: state-changing DNIS actions require the one-time token from the internal page and a trusted initiator.
+            let dnisDecision = DnisActionGuard.applyIfAuthorized(url, source: dnisPendingSource)
+            dnisPendingSource = DnisActionGuard.Source(userInitiated: true)
             let daemon = DnisDaemonController.shared
-            if daemon.enabled, daemon.reconnectState == "OFFLINE", daemon.localState != nil, !url.contains("offline=1"), !url.contains("daemon=off") {
+            if dnisDecision?.allowed != false, daemon.enabled, daemon.reconnectState == "OFFLINE", daemon.localState != nil, !url.contains("offline=1"), !url.contains("daemon=off") {
                 daemon.resume(onlinePeerCount: 0)
             }
             return page("DNIS Distributed Network", DnisOnboardingSession.shared.renderHtml(currentAddress: nil))
@@ -1674,6 +1722,7 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
             return "<div class='card'><h3>\(escape(host)) · \(escape(color.isEmpty ? "—" : color.uppercased()))</h3>" +
                 "<p>\(escape(title))</p>" +
                 pqcStatusLines(inspection, sealedCookies: pqc.sealedCookieCount(for: host)) +
+                (WrapRuntime.isPqcWrappedOrigin(host) ? "<p class='muted'>\(escape(BrowserModel.wrappedPostNotice))\(lastPostHost == host ? " A POST submission from this site was observed." : "")</p>" : "") +
                 "</div>"
         }.joined()
         return """
