@@ -905,7 +905,6 @@ enum LinuxSelfTest {
             check("Wizard iOS: clipboard security warning on the Wizard Complete Script box", page.contains("Security Warning: This script auto-installs your private and public SSH key pair.") && page.contains("immediately clear your clipboard cache after pasting into iSH Shell") && page.contains("id='wizard-complete-script'"))
             if let r = session.result {
                 let script = DnisWizard.buildScript(DnisWizard.paramsFor(r, flavor: session.selectedFlavor, tierMb: r.sshCredentials.nameCard.tierMb))
-                try? script.write(toFile: "/workspace/pss138-ish-script.sh", atomically: true, encoding: .utf8)
                 check("Wizard iOS: script installs iSH dependencies with apk", script.contains("apk update") && script.contains("apk add openssh"))
                 check("Wizard iOS: script creates ~/.ssh/config.d and adds Include config.d/*.conf", script.contains("mkdir -p \"$SSH_DIR/config.d\"") && script.contains("Include config.d/*.conf"))
                 check("Wizard iOS: script places private key (chmod 600), public key (chmod 644) and authorized_keys", script.contains("chmod 600 \"$KEY\"") && script.contains("chmod 644 \"$PUB\"") && script.contains("authorized_keys") && script.contains(r.sshCredentials.clientPrivateKeyPem.trimmingCharacters(in: .whitespacesAndNewlines)) && script.contains("ssh-ed25519 "))

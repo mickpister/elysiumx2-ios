@@ -499,18 +499,18 @@ final class OrganicCrawler {
         }
         if parsed.scheme == "socks5" || parsed.scheme == "socks5h" {
             cfg.connectionProxyDictionary = [
-                kCFNetworkProxiesSOCKSEnable as String: 1,
-                kCFNetworkProxiesSOCKSProxy as String: parsed.host,
-                kCFNetworkProxiesSOCKSPort as String: parsed.port,
+                "SOCKSEnable": 1,
+                "SOCKSProxy": parsed.host,
+                "SOCKSPort": parsed.port,
             ]
         } else {
             cfg.connectionProxyDictionary = [
                 kCFNetworkProxiesHTTPEnable as String: 1,
                 kCFNetworkProxiesHTTPProxy as String: parsed.host,
                 kCFNetworkProxiesHTTPPort as String: parsed.port,
-                kCFNetworkProxiesHTTPSEnable as String: 1,
-                kCFNetworkProxiesHTTPSProxy as String: parsed.host,
-                kCFNetworkProxiesHTTPSPort as String: parsed.port,
+                "HTTPSEnable": 1,
+                "HTTPSProxy": parsed.host,
+                "HTTPSPort": parsed.port,
             ]
         }
         #else
