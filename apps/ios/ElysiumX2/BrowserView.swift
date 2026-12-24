@@ -663,7 +663,7 @@ struct BrowserView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.vertical, 10)
                 .padding(.horizontal, 12)
-                .frame(minHeight: 40, maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
                 .background(elevatedColor)
                 .cornerRadius(8)
         }

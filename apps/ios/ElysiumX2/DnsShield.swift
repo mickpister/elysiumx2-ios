@@ -183,6 +183,26 @@ final class DnsEngine {
         let bytes = [UInt8](data)
         return bytes.suffix(4).map(String.init).joined(separator: ".")
     }
+
+    func statusJSON() -> String {
+        rotationLock.lock()
+        let currentIdx = rotationIndex
+        rotationLock.unlock()
+        let payload: [String: Any] = [
+            "resolverCount": resolvers.count,
+            "dohCapableCount": resolvers.filter { !$0.doh.isEmpty }.count,
+            "adFilterCount": resolvers.filter { $0.adFilter }.count,
+            "rotationIndex": currentIdx,
+            "resolvers": resolvers.map { r in
+                ["name": r.name, "ip": r.ip, "doh": r.doh, "adFilter": r.adFilter] as [String: Any]
+            },
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return text
+    }
 }
 
 final class ShieldEngine {
@@ -212,5 +232,19 @@ final class ShieldEngine {
             "{\"trigger\":{\"url-filter\":\".*\",\"if-domain\":[\"*" + domain + "\"]},\"action\":{\"type\":\"block\"}}"
         }
         return "[\(rules.joined(separator: ","))]"
+    }
+
+    func statusJSON() -> String {
+        let payload: [String: Any] = [
+            "enabled": true,
+            "blockedDomainCount": domains.count,
+            "trackingParamCount": ElysiumCore.trackingQueryParams.count,
+            "sampleDomains": Array(domains.prefix(25)),
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return text
     }
 }
