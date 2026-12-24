@@ -883,6 +883,65 @@ enum LinuxSelfTest {
             DnisActionGuard.lastRejected = nil
         }
 
+
+        // DNIS Wizard Complete Script overhaul (iOS / iSH Shell)
+        do {
+            let session = DnisOnboardingSession.shared
+            let internalSrc = DnisActionGuard.Source(isMainFrame: true, initiatorUrl: "elysium://dnis")
+            func wizAct(_ q: String, token: String? = DnisActionGuard.token()) -> String {
+                "elysium://dnis?" + (token.map { "token=\($0)&" } ?? "") + q
+            }
+            session.resetWizard()
+            DnisDaemonController.shared.setEnabled(true)
+            DnisActionGuard.rotate()
+            DnisActionGuard.applyIfAuthorized(wizAct("register=1&label=mickpister"), source: internalSrc)
+            check("Wizard iOS: onboarding prepared DNIS parameters", session.result != nil)
+            let page = session.renderHtml(currentAddress: nil)
+            check("Wizard iOS: honest copy says the browser prepares parameters only", page.contains("The browser prepares parameters only") && page.contains("Nothing is installed, built or listening on 127.0.0.1:2222") && page.contains("in iSH Shell"))
+            check("Wizard iOS: parameters prepared — not yet built on device", page.contains("Parameters prepared — not yet built on device") && page.contains("SSH keys &amp; config prepared — run the Wizard Complete Script below to install, build, and start"))
+            check("Wizard iOS: Export Private Key / Public Key / Complete Script buttons render with the one-time token", page.contains("Export Private Key") && page.contains("action=export&amp;what=private") && page.contains("Export Public Key (.pub)") && page.contains("Export Complete Script (.sh)") && page.contains("token=\(DnisActionGuard.token())&amp;action=export"))
+            check("Wizard iOS: key placement guide shows exact paths and permissions", page.contains("Where each key and file goes in iSH Shell") && page.contains("~/.ssh/elysium_mickpister_ed25519") && page.contains("~/.ssh/elysium_mickpister_ed25519.pub") && page.contains("~/.elysiumx2-dnis/mickpister/authorized_keys") && page.contains("~/.ssh/config.d/elysium-mickpister.conf") && page.contains("Include config.d/*.conf") && page.contains("chmod 700 ~/.ssh ~/.ssh/config.d"))
+            check("Wizard iOS: module checklist renders and Connect starts locked", DnisWizard.modules.allSatisfy { page.contains(DnisOnboardingSession.escapeHtml($0)) } && page.contains("Connect (locked — 0/5 modules checked)"))
+            check("Wizard iOS: clipboard security warning on the Wizard Complete Script box", page.contains("Security Warning: This script auto-installs your private and public SSH key pair.") && page.contains("immediately clear your clipboard cache after pasting into iSH Shell") && page.contains("id='wizard-complete-script'"))
+            if let r = session.result {
+                let script = DnisWizard.buildScript(DnisWizard.paramsFor(r, flavor: session.selectedFlavor, tierMb: r.sshCredentials.nameCard.tierMb))
+                try? script.write(toFile: "/workspace/pss138-ish-script.sh", atomically: true, encoding: .utf8)
+                check("Wizard iOS: script installs iSH dependencies with apk", script.contains("apk update") && script.contains("apk add openssh"))
+                check("Wizard iOS: script creates ~/.ssh/config.d and adds Include config.d/*.conf", script.contains("mkdir -p \"$SSH_DIR/config.d\"") && script.contains("Include config.d/*.conf"))
+                check("Wizard iOS: script places private key (chmod 600), public key (chmod 644) and authorized_keys", script.contains("chmod 600 \"$KEY\"") && script.contains("chmod 644 \"$PUB\"") && script.contains("authorized_keys") && script.contains(r.sshCredentials.clientPrivateKeyPem.trimmingCharacters(in: .whitespacesAndNewlines)) && script.contains("ssh-ed25519 "))
+                check("Wizard iOS: script clones and builds the container repo and writes container-params.json", script.contains("git clone \"$REPO_URL\"") && script.contains("npm run build") && script.contains("container-params.json") && script.contains("\"distributedId\": \"\(r.distributedId)\"") && r.sshCredentials.sshConfigSnippet.contains(r.distributedId))
+                check("Wizard iOS: script starts elysium-local-sshd.sh on 127.0.0.1:<port> with fallback", script.contains("./scripts/elysium-local-sshd.sh --port \"$PORT\" --label \"$LABEL\" --authorized-keys \"$DNIS_DIR/authorized_keys\" --state-dir \"$DNIS_DIR/sshd\"") && script.contains("built-in localhost sshd fallback") && script.contains("ListenAddress 127.0.0.1"))
+                check("Wizard iOS: script auto-connects with ssh -F and prints the flavor install command", script.contains("ssh -F \"$CONF\" \"elysium-$LABEL\"") && script.contains("./scripts/elysium-install.sh alpine nginx none"))
+                check("Wizard iOS: script and page contain no onion wording", !script.lowercased().contains("onion") && !page.lowercased().contains("onion"))
+                check("Wizard iOS: export filenames", DnisWizard.exportFile("private", r, flavor: "alpine", tierMb: 250)?.filename == "elysium_mickpister_ed25519" && DnisWizard.exportFile("public", r, flavor: "alpine", tierMb: 250)?.filename == "elysium_mickpister_ed25519.pub" && DnisWizard.exportFile("script", r, flavor: "alpine", tierMb: 250)?.filename == "elysium-ish-setup-mickpister.sh" && (DnisWizard.exportFile("public", r, flavor: "alpine", tierMb: 250)?.content.hasPrefix("ssh-ed25519 ") ?? false))
+            }
+            // Connect gate
+            DnisActionGuard.applyIfAuthorized(wizAct("action=connect"), source: internalSrc)
+            check("Wizard iOS: Connect before all checkmarks does nothing", session.connectStatus == nil && session.takePendingClipboardScript() == nil)
+            for m in 1...4 { DnisActionGuard.applyIfAuthorized(wizAct("action=module&m=\(m)&checked=1"), source: internalSrc) }
+            check("Wizard iOS: 4/5 checked keeps Connect locked", !session.allModulesChecked && session.renderHtml(currentAddress: nil).contains("Connect (locked — 4/5 modules checked)"))
+            DnisActionGuard.applyIfAuthorized(wizAct("action=module&m=5&checked=1"), source: internalSrc)
+            check("Wizard iOS: all modules checked unlocks green All Modules Go — Connect", session.allModulesChecked && session.renderHtml(currentAddress: nil).contains("All Modules Go — Connect"))
+            // T11 on new actions
+            let tok = DnisActionGuard.token()
+            check("Wizard iOS: new wizard actions are state-changing under T11", DnisActionGuard.isActionUrl("elysium://dnis?action=export&what=private") && DnisActionGuard.isActionUrl("elysium://dnis?action=connect"))
+            let missTok = DnisActionGuard.applyIfAuthorized(wizAct("action=export&what=private", token: nil), source: internalSrc)
+            let extTok = DnisActionGuard.applyIfAuthorized(wizAct("action=export&what=private", token: tok), source: DnisActionGuard.Source(initiatorUrl: "https://evil.example/"))
+            let embTok = DnisActionGuard.applyIfAuthorized(wizAct("action=connect", token: tok), source: DnisActionGuard.Source(isMainFrame: false, initiatorUrl: "elysium://dnis"))
+            check("Wizard iOS: T11 rejects missing / external / embedded export & connect with zero effect", missTok?.allowed == false && extTok?.reason == "external-initiator" && embTok?.reason == "embedded-content" && session.takePendingExport() == nil && session.connectStatus == nil && DnisActionGuard.token() == tok)
+            let okExport = DnisActionGuard.applyIfAuthorized(wizAct("action=export&what=private", token: tok), source: internalSrc)
+            let exported = session.takePendingExport()
+            check("Wizard iOS: authorized Export Private Key queues the key file", okExport?.allowed == true && exported?.filename == "elysium_mickpister_ed25519" && (exported?.content.contains("PRIVATE KEY") ?? false))
+            let replayExport = DnisActionGuard.applyIfAuthorized(wizAct("action=export&what=private", token: tok), source: internalSrc)
+            check("Wizard iOS: T11 replay of export token rejected", replayExport?.allowed == false && session.takePendingExport() == nil)
+            DnisActionGuard.applyIfAuthorized(wizAct("action=connect"), source: internalSrc)
+            let clip = session.takePendingClipboardScript()
+            check("Wizard iOS: All Modules Go — Connect copies the script and reports status", (session.connectStatus ?? "").hasPrefix("All modules go — paste into iSH Shell to build, start 127.0.0.1:") && clip != nil)
+            session.resetWizard()
+            DnisDaemonController.shared.setEnabled(false)
+            DnisActionGuard.lastRejected = nil
+        }
+
         // T10 parity: cookie handling source checks (BrowserView / OriginClient are WebKit-only)
         if let bv = try? String(contentsOfFile: "apps/ios/ElysiumX2/BrowserView.swift", encoding: .utf8),
            let oc = try? String(contentsOfFile: "apps/ios/ElysiumX2/OriginClient.swift", encoding: .utf8) {

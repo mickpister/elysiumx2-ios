@@ -1697,7 +1697,14 @@ final class DnisLocalhostSshMultiplexer {
         }
         let cleanHandle = String(clean)
         guard let canonical = DnisAddress.normalizeDistributedId(distributedId) else { return nil }
-        if let existing = bindings[cleanHandle] { return existing }
+        if var existing = bindings[cleanHandle] {
+            if existing.distributedId == canonical { return existing }
+            // Same label registered again with a new distributed ID: keep the port, rebind the ID.
+            existing.distributedId = canonical
+            existing.termuxProxyCommand = "dnis-termux proxy --id \(canonical) --port \(existing.port)"
+            bindings[cleanHandle] = existing
+            return existing
+        }
         let port = nextPort
         nextPort += 1
         let config = "\(homeDir)/.ssh/config.d/elysium-\(cleanHandle).conf"
@@ -2235,6 +2242,42 @@ final class DnisOnboardingSession {
     var selectedFlavor = "alpine"
     var selectedTier = 250
 
+    // Wizard overhaul: user checkmarks for the "All Modules Go" Connect gate, plus native side effects.
+    var moduleChecks: [Bool] = Array(repeating: false, count: DnisWizard.modules.count)
+    var connectStatus: String?
+    var pendingExport: DnisExportFile?
+    var pendingClipboardScript: String?
+    var scrollToWizardScript = false
+    var lastExportNote: String?
+
+    var allModulesChecked: Bool { moduleChecks.allSatisfy { $0 } }
+
+    func takePendingExport() -> DnisExportFile? {
+        mutex.lock(); defer { mutex.unlock() }
+        let e = pendingExport
+        pendingExport = nil
+        return e
+    }
+
+    func takePendingClipboardScript() -> String? {
+        mutex.lock(); defer { mutex.unlock() }
+        let c = pendingClipboardScript
+        pendingClipboardScript = nil
+        return c
+    }
+
+    func resetWizard() {
+        mutex.lock(); defer { mutex.unlock() }
+        moduleChecks = Array(repeating: false, count: DnisWizard.modules.count)
+        connectStatus = nil
+        pendingExport = nil
+        pendingClipboardScript = nil
+        scrollToWizardScript = false
+        lastExportNote = nil
+        latest = nil
+        lastError = nil
+    }
+
     var result: DnisOnboardingResult? {
         mutex.lock(); defer { mutex.unlock() }
         return latest
@@ -2282,6 +2325,76 @@ final class DnisOnboardingSession {
             .replacingOccurrences(of: "\"", with: "&quot;")
     }
 
+
+    private func wizardAct(_ token: String, _ query: String) -> String {
+        "elysium://dnis?token=\(DnisOnboardingSession.escapeHtml(token))&amp;\(query)"
+    }
+
+    private func preparationBannerHtml() -> String {
+        let e = DnisOnboardingSession.escapeHtml
+        return "<div class='card' style='border:2px solid #c47b00'><h3 style='color:#c47b00'>&#9888; The browser prepares parameters only — it does not build the container</h3><p><strong>\(e(DnisWizard.upfrontBanner))</strong></p><p class='muted'>\(e(DnisWizard.preparationNotice))</p></div>"
+    }
+
+    private func exportButtonsHtml(_ token: String) -> String {
+        "<p><a href='\(wizardAct(token, "action=export&amp;what=private"))'><strong>Export Private Key</strong></a> · <a href='\(wizardAct(token, "action=export&amp;what=public"))'>Export Public Key (.pub)</a> · <a href='\(wizardAct(token, "action=export&amp;what=script"))'>Export Complete Script (.sh)</a></p>"
+    }
+
+    private func placementGuideHtml(_ label: String) -> String {
+        let e = DnisOnboardingSession.escapeHtml
+        let l = (try? DnisWizard.sanitizeLabel(label)) ?? "dnis"
+        var h = "<h3>Where each key and file goes in iSH Shell</h3><p class='muted'>The Wizard Complete Script places all of these automatically. If you exported the files yourself, put them here:</p><table style='width:100%;border-collapse:collapse;font-size:12px'>"
+        for g in DnisWizard.keyPlacementGuide(label) {
+            h += "<tr><td style='vertical-align:top;padding:4px 6px 4px 0'><strong>\(e(g.title))</strong><br><span class='muted'>\(e(g.purpose))</span></td><td style='vertical-align:top;padding:4px 0'><code>\(e(g.path))</code><br><span class='muted'>\(e(g.permissions))</span></td></tr>"
+        }
+        h += "</table><p class='muted'>Also run <code>chmod 700 ~/.ssh ~/.ssh/config.d</code>. Private key &rarr; <code>~/.ssh/elysium_\(e(l))_ed25519</code>; public key &rarr; <code>~/.ssh/elysium_\(e(l))_ed25519.pub</code> and the container's <code>authorized_keys</code>. Tip: in iSH, the Files app can reach iSH files under On My iPhone/iPad &rsaquo; iSH.</p>"
+        return h
+    }
+
+    private func moduleChecklistHtml(_ token: String) -> String {
+        let e = DnisOnboardingSession.escapeHtml
+        var h = "<div class='card' id='modules'><h3>Module Checklist · All Modules Go</h3><p class='muted'>Check off each module yourself. The Connect button unlocks only when every module is checkmarked. Checking modules does not build anything: the local container is built only when you run the Wizard Complete Script in iSH Shell.</p>"
+        for (i, m) in DnisWizard.modules.enumerated() {
+            let n = i + 1
+            if moduleChecks[i] {
+                h += "<p><a href='\(wizardAct(token, "action=module&amp;m=\(n)&amp;checked=0"))' style='color:#1f8a3b;font-weight:700'>&#9745;</a> \(e(m))</p>"
+            } else {
+                h += "<p><a href='\(wizardAct(token, "action=module&amp;m=\(n)&amp;checked=1"))'>&#9744;</a> \(e(m))</p>"
+            }
+        }
+        let count = moduleChecks.filter { $0 }.count
+        if allModulesChecked && result != nil {
+            h += "<p><a href='\(wizardAct(token, "action=connect"))' style='display:inline-block;padding:8px 14px;border-radius:999px;background:#1f8a3b;color:#fff;font-weight:700'>All Modules Go — Connect</a></p>"
+        } else {
+            h += "<p><span aria-disabled='true' style='display:inline-block;padding:8px 14px;border-radius:999px;opacity:.5;border:1px solid #888'>Connect (locked — \(count)/\(DnisWizard.modules.count) modules checked)</span></p>"
+        }
+        if let st = connectStatus {
+            h += "<p style='color:#1f8a3b;font-weight:700'>\(e(st))</p><p class='muted'>The Wizard Complete Script was copied to the clipboard and is shown below. Nothing is listening on 127.0.0.1:\(result?.sshCredentials.binding.port ?? 2222) until the script has run in iSH Shell.</p>"
+        }
+        h += "</div>"
+        return h
+    }
+
+    private func wizardCompleteScriptHtml(_ token: String) -> String {
+        let e = DnisOnboardingSession.escapeHtml
+        let highlight = scrollToWizardScript || connectStatus != nil
+        scrollToWizardScript = false
+        var h = "<div class='card' id='wizard-complete-script'\(highlight ? " style='border:2px solid #1f8a3b'" : "")><h3>Wizard Complete Script · iSH Shell (iOS)</h3>"
+        h += "<div style='border:2px solid #c62828;border-radius:8px;padding:8px;margin:6px 0'><strong style='color:#e5534b'>\(e(DnisWizard.clipboardWarning))</strong></div>"
+        guard let r = result else {
+            h += "<p class='muted'>Available after Steps 2 &amp; 3. Once your DNIS identity, SSH keys and container parameters are prepared, the single all-inclusive iSH Shell script appears here for copy-paste.</p></div>"
+            return h
+        }
+        let p = DnisWizard.paramsFor(r, flavor: selectedFlavor, tierMb: r.sshCredentials.nameCard.tierMb)
+        let script = DnisWizard.buildScript(p)
+        h += "<p>This one script installs iSH (Alpine) dependencies (<code>openssh git nodejs npm busybox curl tar</code>), places your SSH keys and config, clones and builds <code>elysiumx2-dnis-container</code>, writes your prepared container parameters, starts the localhost <code>127.0.0.1:\(p.port)</code> SSH listener, and connects. Copy it and paste it into iSH Shell, or export it as <code>\(e(DnisWizard.scriptFilename(p.label)))</code>. Termux is Android-only; on iOS the equivalent terminal is iSH Shell (Alpine Linux, uses <code>apk</code>).</p>"
+        h += "<p><a href='\(wizardAct(token, "action=copy-script"))'><strong>Copy Complete Script</strong></a> · <a href='\(wizardAct(token, "action=export&amp;what=script"))'>Export .sh</a></p>"
+        if let note = lastExportNote { h += "<p style='color:#1f8a3b'>\(e(note))</p>" }
+        h += "<pre id='wizard-script-text'>\(e(script))</pre>"
+        h += "<p class='muted'>Prefer files? Save <code>\(e(DnisWizard.scriptFilename(p.label)))</code> with Export .sh into the iSH folder in the Files app, then in iSH run <code>sh /root/\(e(DnisWizard.scriptFilename(p.label)))</code> (files saved under iSH's Documents appear in its home or /root depending on your iSH version; use <code>ls</code> to locate it).</p>"
+        h += "</div>"
+        return h
+    }
+
     /// HTML body for elysium://dnis (GUI toggle + 6 guided steps).
     func renderHtml(currentAddress: String?, actionToken: String = DnisActionGuard.token()) -> String {
         let e = DnisOnboardingSession.escapeHtml
@@ -2306,6 +2419,7 @@ final class DnisOnboardingSession {
         if let rejected = DnisActionGuard.lastRejected {
             html += "<div class='card'><p style='color:#e5534b'><strong>DNIS action refused (\(e(rejected))).</strong> State-changing DNIS actions are accepted only from this internal page with its one-time action token.</p></div>"
         }
+        html += preparationBannerHtml()
         let r = result
         html += """
         <div class="card">
@@ -2344,7 +2458,8 @@ final class DnisOnboardingSession {
             let d = r.importDescriptor
             html += """
             <div class="card">
-              <h3>Step 4 · Signed Import of elysiumx2-dnis-container</h3>
+              <h3>Step 4 · Container Repository Parameters (Signed Import of elysiumx2-dnis-container)</h3>
+              <p class="muted"><strong>Parameters prepared — not yet built on device.</strong> The repository is cloned and built only when the Wizard Complete Script runs in iSH Shell.</p>
               <p>Repository: <a href="\(d.repositoryUrl)">\(d.repository)</a> (branch <code>\(d.branch)</code>)</p>
               <p style="word-break:break-all">Descriptor digest: <code>\(d.descriptorDigestHex)</code><br>Signature: \(DnisOnboarding.verifyImportDescriptor(d, bhc: r.networkToken.certificate) ? "✅ hybrid-signed by your network-wide token" : "❌")<br>Bound to: <code>\(e(d.distributedId))</code></p>
             </div>
@@ -2352,7 +2467,7 @@ final class DnisOnboardingSession {
             let c = r.sshCredentials
             html += """
             <div class="card">
-              <h3>Step 5 · Complete BusyBox localhost SSH Credential Pack</h3>
+              <h3>Step 5 · Complete BusyBox localhost SSH Credential Pack (parameters)</h3>
               <p>Tier:
             """
             for t in DnisOnboarding.tierSizes {
@@ -2365,7 +2480,9 @@ final class DnisOnboardingSession {
               <pre>container: \(e(c.nameCard.containerHandle))\ndistributed ID: \(e(c.nameCard.distributedId))\nIC short fingerprint: \(e(c.nameCard.icShortFingerprint))\nlocalhost endpoint: \(e(c.nameCard.localhostEndpoint))\nssh: \(e(c.nameCard.sshCommand))\ntier: \(c.nameCard.tierMb) MB · flavor: \(e(c.nameCard.flavor))</pre>
               <p><strong>SSH config</strong></p><pre>\(e(c.sshConfigSnippet))</pre>
               <p><strong>Client public key</strong></p><pre>\(e(c.clientPublicKeyPem))</pre>
-              <p><strong>Client private key (keep local)</strong></p><pre>\(e(c.clientPrivateKeyPem))</pre>
+              <p><strong>Client private key (keep local)</strong></p>\(exportButtonsHtml(actionToken))<pre>\(e(c.clientPrivateKeyPem))</pre>
+              <p class="muted"><strong>SSH keys &amp; config prepared — run the Wizard Complete Script below to install, build, and start <code>127.0.0.1:\(c.binding.port)</code>.</strong> Nothing is listening on that port yet.</p>
+              \(placementGuideHtml(r.distributedId.split(separator: ".").first.map(String.init) ?? "dnis"))
             </div>
             <div class="card">
               <h3>Step 6 · Install Your Linux Flavor Inside BusyBox SSH</h3>
@@ -2381,7 +2498,63 @@ final class DnisOnboardingSession {
             </div>
             """
         }
+        html += moduleChecklistHtml(actionToken)
+        html += wizardCompleteScriptHtml(actionToken)
+        html += "<p><a href='\(wizardAct(actionToken, "action=reset"))'>Reset DNIS onboarding</a> · <a href='https://github.com/mickpister/elysiumx2-dnis-container'>DNIS container repository</a></p>"
         return html
+    }
+
+    func handleWizardAction(_ action: String, _ v: (String) -> String?) {
+        let session = self
+        switch action {
+        case "module":
+            let idx = (Int(v("m") ?? "") ?? 0) - 1
+            mutex.lock()
+            if moduleChecks.indices.contains(idx) {
+                moduleChecks[idx] = v("checked") != "0"
+                connectStatus = nil
+            }
+            mutex.unlock()
+        case "connect":
+            mutex.lock()
+            let r = latest
+            let all = moduleChecks.allSatisfy { $0 }
+            if let r, all {
+                let p = DnisWizard.paramsFor(r, flavor: selectedFlavor, tierMb: r.sshCredentials.nameCard.tierMb)
+                pendingClipboardScript = DnisWizard.buildScript(p)
+                scrollToWizardScript = true
+                connectStatus = "All modules go — paste into iSH Shell to build, start 127.0.0.1:\(p.port), and connect"
+                lastError = nil
+            } else if r == nil {
+                lastError = "Register a cryptographic DNIS name first (Steps 2 & 3) so the container parameters can be prepared."
+            } else {
+                lastError = "Check off every module first. Connect unlocks only when all modules are checkmarked."
+            }
+            mutex.unlock()
+            _ = session
+        case "copy-script":
+            mutex.lock()
+            if let r = latest {
+                pendingClipboardScript = DnisWizard.buildScript(DnisWizard.paramsFor(r, flavor: selectedFlavor, tierMb: r.sshCredentials.nameCard.tierMb))
+                lastExportNote = "Wizard Complete Script copied. Paste it into iSH Shell, then clear your clipboard and keyboard / OS clipboard history."
+            } else {
+                lastError = "Register a cryptographic DNIS name first (Steps 2 & 3)."
+            }
+            mutex.unlock()
+        case "export":
+            mutex.lock()
+            if let f = DnisWizard.exportFile(v("what"), latest, flavor: selectedFlavor, tierMb: latest?.sshCredentials.nameCard.tierMb ?? selectedTier) {
+                pendingExport = f
+                lastExportNote = "Choose Save to Files (or another app) in the share sheet to save \(f.filename)."
+            } else {
+                lastError = "Nothing to export yet. Register a cryptographic DNIS name first (Steps 2 & 3)."
+            }
+            mutex.unlock()
+        case "reset":
+            resetWizard()
+        default:
+            break
+        }
     }
 
     /// Handle elysium://dnis query actions from the GUI.
@@ -2394,6 +2567,8 @@ final class DnisOnboardingSession {
         if let f = v("flavor") { selectFlavor(f.lowercased()) }
         if let t = v("tier"), let n = Int(t) { selectTier(n) }
         if v("register") == "1", let label = v("label"), !label.isEmpty { register(label: label) }
+        // Wizard overhaul actions (already authorized by the T11 one-time token guard before handle() runs).
+        if let a = v("action") { handleWizardAction(a, v) }
         if let cert = v("cert"), let decoded = cert.removingPercentEncoding { DnisCertificateStore.shared.importCertificate(jsonText: decoded) }
     }
 }
@@ -2470,7 +2645,7 @@ enum DnisActionGuard {
         return current
     }
 
-    private static let actionNames: Set<String> = ["daemon", "offline", "reconnect", "flavor", "tier", "register", "cert"]
+    private static let actionNames: Set<String> = ["daemon", "offline", "reconnect", "flavor", "tier", "register", "cert", "action"]
 
     private static func queryItems(_ url: String) -> [URLQueryItem] {
         URLComponents(string: url)?.queryItems ?? []

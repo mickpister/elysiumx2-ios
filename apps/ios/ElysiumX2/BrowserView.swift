@@ -1209,6 +1209,49 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
         lock = inspection
     }
 
+    /// DNIS wizard: presents the iOS share sheet (Save to Files) for an exported key/script and copies the
+    /// Wizard Complete Script to the clipboard. Only reachable after the T11 one-time token guard authorized
+    /// the export / connect / copy action from the internal elysium://dnis page.
+    func handleDnisWizardNativeEffects() {
+        let session = DnisOnboardingSession.shared
+        if let script = session.takePendingClipboardScript() {
+            UIPasteboard.general.string = script
+        }
+        if let file = session.takePendingExport() {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elysiumx2-dnis-export", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let target = dir.appendingPathComponent(file.filename)
+            do {
+                try file.content.write(to: target, atomically: true, encoding: .utf8)
+                try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: target.path)
+            } catch {
+                session.lastExportNote = "Export failed: \(error.localizedDescription)"
+                return
+            }
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            guard var top = scenes.flatMap({ $0.windows }).first(where: { $0.isKeyWindow })?.rootViewController else {
+                session.lastExportNote = "Export failed: no window available to present the share sheet."
+                return
+            }
+            while let presented = top.presentedViewController { top = presented }
+            let sheet = UIActivityViewController(activityItems: [target], applicationActivities: nil)
+            sheet.completionWithItemsHandler = { _, completed, _, _ in
+                session.lastExportNote = completed ? "Exported \(file.filename)." : "Export cancelled. Nothing was saved."
+                try? FileManager.default.removeItem(at: target)
+            }
+            if let pop = sheet.popoverPresentationController {
+                pop.sourceView = top.view
+                pop.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
+            }
+            top.present(sheet, animated: true)
+        }
+        if session.scrollToWizardScript {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                self?.webView.evaluateJavaScript("(function(){var e=document.getElementById('wizard-complete-script');if(e){e.scrollIntoView();}})()", completionHandler: nil)
+            }
+        }
+    }
+
     func openInternal(_ url: String, dnisSource: DnisActionGuard.Source = DnisActionGuard.Source(userInitiated: true)) {
         dnisPendingSource = dnisSource
         if url.hasPrefix("elysium://theme") {
@@ -1683,7 +1726,10 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
             if dnisDecision?.allowed != false, daemon.enabled, daemon.reconnectState == "OFFLINE", daemon.localState != nil, !url.contains("offline=1"), !url.contains("daemon=off") {
                 daemon.resume(onlinePeerCount: 0)
             }
-            return page("DNIS Distributed Network", DnisOnboardingSession.shared.renderHtml(currentAddress: nil))
+            let dnisHtml = page("DNIS Distributed Network", DnisOnboardingSession.shared.renderHtml(currentAddress: nil))
+            // Wizard overhaul: exports / clipboard requested only by T11-authorized elysium://dnis actions.
+            DispatchQueue.main.async { [weak self] in self?.handleDnisWizardNativeEffects() }
+            return dnisHtml
         }
         if url.contains("elysium://cookies") {
             return page("Cookie Vault", """
