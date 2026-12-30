@@ -1998,3 +1998,86 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
           <a href="elysium://search?q=how+to+make+money&amp;tab=organic&amp;page=1">Explore Web</a>
           <a href="elysium://search?q=DNS+TLS+networking&amp;tab=organic&amp;page=1">Security &amp; Networking</a>
           <a href="elysium://wiki">How ElysiumX² Works</a>
+          \(devQuickLink)
+        </div>
+        \(recent)
+        """)
+    }
+
+    private func displayDomain(_ raw: String) -> String {
+        guard let url = URL(string: raw), let host = url.host else { return raw }
+        let path = url.path == "/" ? "" : url.path
+        return host + (path.count > 42 ? String(path.prefix(42)) + "…" : path)
+    }
+
+    private func page(_ title: String, _ body: String, allowWikiScript: Bool = false) -> String {
+        let bg = darkMode ? "#121316" : "#ffffff"
+        let surface = darkMode ? "#1e1f24" : "#f8f9fa"
+        let elevated = darkMode ? "#282a31" : "#f1f3f4"
+        let border = darkMode ? "#343741" : "#dadce0"
+        let text = darkMode ? "#f1f3f5" : "#202124"
+        let muted = darkMode ? "#9aa0a6" : "#5f6368"
+        let link = darkMode ? "#8ab4f8" : "#1a0dab"
+        let accent = darkMode ? "#8ab4f8" : "#1a73e8"
+        let nextTheme = darkMode ? "light" : "dark"
+        let darkLabel = darkMode ? "On" : "Off"
+        return """
+        <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">
+        <meta http-equiv="Content-Security-Policy" content="\(allowWikiScript ? "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none';" : "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none';")">
+        <title>\(escape(title))</title><style>
+          .wiki-search-wrap { margin-top:10px; }
+          #wiki-search { width:100%; padding:8px 11px; border-radius:8px; border:1px solid var(--border); background:var(--elevated); color:var(--text); font-size:13px; outline:none; }
+          #wiki-search:focus { border-color:var(--accent); }
+          :root { --bg:\(bg); --surface:\(surface); --elevated:\(elevated); --border:\(border); --text:\(text); --muted:\(muted); --link:\(link); --accent:\(accent); }
+          * { box-sizing:border-box; }
+          body { margin:0; min-height:100vh; display:flex; flex-direction:column; font:14px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; background:var(--bg); color:var(--text); }
+          a { color:var(--link); text-decoration:none; }
+          a:hover { text-decoration:underline; }
+          main { width:100%; max-width:820px; margin:0 auto; padding:10px 14px 20px; flex:1; }
+          .meta-bar { font-size:12px; color:var(--muted); padding:6px 2px 10px; border-bottom:1px solid var(--border); margin-bottom:10px; }
+          .quick-links { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
+          .quick-links a { background:var(--elevated); border:1px solid var(--border); color:var(--text); padding:5px 11px; border-radius:999px; font-size:12px; }
+          .result { padding:11px 2px; border-bottom:1px solid var(--border); }
+          .result-top { display:flex; align-items:center; gap:8px; margin-bottom:3px; flex-wrap:wrap; }
+          .badge { display:inline-block; font-size:11px; font-weight:600; color:var(--accent); background:var(--elevated); border:1px solid var(--border); padding:1px 7px; border-radius:999px; }
+          .badge.scraped { color:var(--muted); }
+          .result-url { font-size:12px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:75%; }
+          .result h3 { margin:2px 0 4px; font-size:16px; font-weight:500; line-height:1.3; }
+          .snippet { margin:0 0 4px; font-size:13px; color:var(--text); opacity:0.9; }
+          .result-meta { font-size:11px; color:var(--muted); }
+          .card { background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:14px; margin-bottom:12px; }
+          .card.settled { border-left:3px solid var(--accent); }
+          .card h2, .card h3 { margin:4px 0 8px; }
+          .card ul { margin:6px 0 0 18px; padding:0; }
+          .card li { margin-bottom:5px; }
+          .muted { color:var(--muted); }
+          pre { white-space:pre-wrap; word-break:break-word; font-size:12px; background:var(--elevated); padding:10px; border-radius:8px; overflow:auto; }
+          table { width:100%; border-collapse:collapse; font-size:12px; }
+          td, th { text-align:left; padding:6px 5px; border-bottom:1px solid var(--border); }
+          .dir-list { font-family:ui-monospace,Menlo,monospace; font-size:12px; }
+          .dir-row { padding:4px 0; }
+          .dir-info { padding:2px 0; color:var(--muted); }
+          .pagination { display:flex; align-items:center; justify-content:center; gap:6px; padding:18px 0 8px; flex-wrap:wrap; }
+          .pg-num, .pg-btn { display:inline-flex; align-items:center; justify-content:center; min-width:34px; height:34px; padding:0 10px; border-radius:999px; background:var(--elevated); border:1px solid var(--border); color:var(--text); font-size:13px; font-weight:500; }
+          .pg-num.active { background:var(--accent); color:#ffffff; border-color:var(--accent); }
+          .footer { margin-top:auto; padding:10px 14px; border-top:1px solid var(--border); background:var(--surface); display:flex; flex-wrap:wrap; gap:14px; justify-content:center; font-size:12px; color:var(--muted); }
+          .footer a { color:var(--muted); }
+        </style></head><body><main>\(body)</main><footer class="footer"><a href="elysium://wiki">Wiki</a><a href="elysium://theme?mode=\(nextTheme)">Dark Mode: \(darkLabel)</a><a href="elysium://pqc">Security</a><a href="elysium://dns">DNS</a><a href="elysium://shield">Shield</a><a href="elysium://cookies">Cookies</a>\(developerMode ? "<a href='elysium://model'>Engine</a>" : "")</footer></body></html>
+        """
+    }
+
+    private func escape(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&#39;")
+    }
+}
+
+struct WebViewContainer: UIViewRepresentable {
+    let model: BrowserModel
+    func makeUIView(context: Context) -> WKWebView { model.webView }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
