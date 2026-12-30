@@ -990,6 +990,18 @@ enum LinuxSelfTest {
             check("Wave2 iOS: real GET /health on DNIS returns 200 ok=true", dnisH.ok && dnisH.status == 200 && dnisH.service == "dnis-container")
             let ircH = DnisOnboardingSession.shared.probeIrcHealth()
             check("Wave2 iOS: real GET /health on IRC returns 200 ok=true", ircH.ok && ircH.status == 200 && ircH.service == "dnis-irc")
+            let subObj = dnisH.payload?["subProtocols"] as? [String: Any]
+            let ipArr = dnisH.payload?["ipReplacementTable"] as? [[String: Any]]
+            let zkProof = dnisH.payload?["zkLivenessProof"] as? [String: Any]
+            check("Wave2 iOS: /health matches backend contract (subProtocols object, ipReplacementTable array, real zkLivenessProof, bare ircNetworkId)",
+                  (subObj?["site"] as? Bool) == true && (subObj?["irc"] as? Bool) == true &&
+                  (ipArr?.count ?? 0) >= 2 &&
+                  (dnisH.payload?["zkLivenessVerified"] as? Bool) == true &&
+                  (dnisH.payload?["registered"] as? Bool) == true &&
+                  (zkProof?["scheme"] as? String) == "schnorr-ed25519-sha3-512/zk-liveness-v1" &&
+                  (ircH.payload?["ircNetworkId"] as? String) == InAppDnisDaemon.shared.ircHostAddress &&
+                  (ircH.payload?["hostAddress"] as? String) == "elysium-irc://" + InAppDnisDaemon.shared.ircHostAddress &&
+                  (ircH.payload?["registeredWithRouter"] as? Bool) == true)
 
             if let pc = dnisH.payload?["peerCard"] as? [String: Any],
                let card = pc["card"] as? [String: Any],

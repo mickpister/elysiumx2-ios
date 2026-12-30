@@ -51,6 +51,7 @@ final class InAppDnisDaemon {
 
     private(set) var zkLivenessEpoch: Int64 = 0
     private(set) var zkLivenessProofHash: String = ""
+    private(set) var lastZkLivenessProof: [String: Any]? = nil
     private(set) var zkDiscoverable: Bool = false
     private var discoverabilityIssuedAt: Int64 = 0
 
@@ -179,18 +180,70 @@ final class InAppDnisDaemon {
         #endif
     }
 
-    func renewZkLiveness() {
+    @discardableResult
+    func renewZkLiveness() -> [String: Any] {
         lock.lock(); defer { lock.unlock() }
-        renewZkLivenessLocked()
+        return renewZkLivenessLocked()
     }
 
-    private func renewZkLivenessLocked() {
-        let epoch = Int64(Date().timeIntervalSince1970) / 300
-        zkLivenessEpoch = epoch
-        let proof = DnisPrimitives.domainHash("ElysiumX2/ZkLiveness/v1", [
-            canonicalAddress, DnisGenesis.anchorHex, String(epoch)
-        ])
-        zkLivenessProofHash = DnisHex.encode(proof)
+    @discardableResult
+    private func renewZkLivenessLocked() -> [String: Any] {
+        let edSeed = (classicalPrivKey as? DnisHybridKeyPair)?.seed ?? []
+        let proof = GarlicPeerTransport.createZkLivenessProof(
+            edPubPem: classicalPubPem,
+            edSeed32: edSeed,
+            pqcPublicKeyHex: mlDsaPubSpkiHex,
+            canonicalAddress: canonicalAddress
+        )
+        lastZkLivenessProof = proof
+        zkLivenessEpoch = (proof["epoch"] as? Int64) ?? Int64(Date().timeIntervalSince1970 / 60)
+        zkLivenessProofHash = (proof["commitmentHex"] as? String) ?? ""
+        return proof
+    }
+
+    struct RegistrationStatus {
+        let registered: Bool
+        let zkLivenessVerified: Bool
+        let subProtocols: [String: Bool]
+        let proof: [String: Any]
+    }
+
+    func verifyRegistration() -> RegistrationStatus {
+        lock.lock()
+        let proof = lastZkLivenessProof ?? renewZkLivenessLocked()
+        let edPem = classicalPubPem
+        let pqcPub = mlDsaPubSpkiHex
+        let ca = canonicalAddress
+        let running = runningFlag
+        let hasIrc = services["irc"] != nil
+        let hasGopher = services["gopher"] != nil
+        lock.unlock()
+
+        let zkOk = GarlicPeerTransport.verifyZkLivenessProof(
+            proof,
+            edPubPem: edPem,
+            pqcPublicKeyHex: pqcPub,
+            canonicalAddress: ca
+        )
+        let pc = buildSignedPeerCard()
+        var sigOk = false
+        if let card = pc["card"] as? [String: Any],
+           let sig = pc["signature"] as? [String: Any],
+           let cardData = try? JSONSerialization.data(withJSONObject: card, options: [.sortedKeys]) {
+            sigOk = verifyHybridMlDsa65(cardData, envelope: sig, expectedPqcPubHex: pqcPub)
+        }
+        let bindingOk = GarlicPeerTransport.verifySiteIdentityBinding(
+            distributedId: ca,
+            classicalPublicKeyPem: edPem,
+            pqcPublicKeyHex: pqcPub
+        )
+        let kemOk = (GarlicPeerTransport.shared.localHop?.mlKemPubSpkiHex.count ?? 0) == 1206 * 2
+        return RegistrationStatus(
+            registered: running && sigOk && bindingOk && kemOk,
+            zkLivenessVerified: zkOk,
+            subProtocols: ["site": true, "irc": hasIrc, "gopher": hasGopher],
+            proof: proof
+        )
     }
 
     private func initIdentityLocked(storageDir: URL) {
@@ -210,7 +263,7 @@ final class InAppDnisDaemon {
         canonicalAddress = "ios.\(nodeId)"
         GarlicPeerTransport.shared.initLocalHop(nodeId: nodeId)
         ircHostAddress = "\(IrcWizard.defaultLabel).\(ircId)"
-        ircNetworkId = "elysium-irc://" + ircHostAddress
+        ircNetworkId = ircHostAddress
         registrationTokenFingerprint = String(DnisHex.encode(DnisPrimitives.domainHash("ElysiumX2/RegToken/v1", [canonicalAddress, mlDsaPubSpkiHex])).prefix(32))
         if let data = try? JSONSerialization.data(withJSONObject: ["canonicalAddress": canonicalAddress, "ircHostAddress": ircHostAddress]) {
             try? data.write(to: idFile)
@@ -519,10 +572,35 @@ final class InAppDnisDaemon {
         return ["card": card, "classicalPublicKeyPem": pubPem, "signature": sig]
     }
 
-    private func ipTableDict() -> [String: Any] {
+    private func ipTableArray() -> [[String: Any]] {
         lock.lock()
-        let entries = ipReplacementTable.map { ["nodeAddress": $0.key, "syntheticIpv4": $0.value] }
+        let table = ipReplacementTable
+        let ircHa = ircHostAddress
+        let ep = zkLivenessEpoch
         lock.unlock()
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let localHopId = GarlicPeerTransport.shared.localHop?.hopId ?? "hop-local"
+        let peerEp = advertisedPeerEndpoint()
+        return table.map { (addr, ip) in
+            let isIrc = addr.lowercased() == ircHa.lowercased()
+            let svc = isIrc ? "irc" : "site"
+            let route = isIrc ? "/dnis-irc/\(addr)/" : "/dnis/\(addr)/"
+            return [
+                "canonicalAddress": addr,
+                "service": svc,
+                "syntheticIp": ip,
+                "localRoute": route,
+                "garlicHops": [localHopId],
+                "zkOnline": true,
+                "lastVerifiedEpoch": ep,
+                "expiresAt": nowMs + 10 * 60 * 1000,
+                "endpoint": peerEp
+            ]
+        }
+    }
+
+    private func ipTableDict() -> [String: Any] {
+        let entries = ipTableArray()
         return ["ok": true, "count": entries.count, "entries": entries]
     }
 
@@ -536,8 +614,9 @@ final class InAppDnisDaemon {
             return false
         }
         if req.pathname == "/health" && (req.method == "GET" || headOnly) {
+            let reg = verifyRegistration()
             lock.lock()
-            let peers = Array(verifiedPeers.keys)
+            let vPeers = Array(verifiedPeers.keys)
             let ca = canonicalAddress
             let gwP = boundGatewayPort
             let prP = boundPeerPort
@@ -546,6 +625,7 @@ final class InAppDnisDaemon {
             let ph = zkLivenessProofHash
             let fp = registrationTokenFingerprint
             lock.unlock()
+            let allPeers = Array(Set(GarlicPeerTransport.shared.knownPeerAddresses + vPeers))
             writeJson(fd: fd, status: 200, obj: [
                 "ok": true,
                 "service": "dnis-container",
@@ -554,18 +634,20 @@ final class InAppDnisDaemon {
                 "canonicalAddress": ca,
                 "gatewayPort": gwP,
                 "peerPort": prP,
-                "registered": true,
+                "registered": reg.registered,
                 "handshakeMode": "ml-kem-768+x25519+ml-dsa-65",
                 "registrationTokenFingerprint": fp,
-                "subProtocols": ["site", "irc", "gopher"],
+                "subProtocols": reg.subProtocols,
                 "zkDiscoverable": disc,
-                "zkLivenessVerified": true,
+                "zkLivenessVerified": reg.zkLivenessVerified,
                 "zkLivenessEpoch": ep,
                 "zkLivenessProofHash": ph,
+                "zkLivenessProof": reg.proof,
                 "identitySource": "in-app-ios",
-                "knownPeers": peers,
+                "knownPeers": allPeers,
+                "hostedSites": [ca],
                 "peerCard": buildSignedPeerCard(),
-                "ipReplacementTable": ipTableDict()
+                "ipReplacementTable": ipTableArray()
             ], headOnly: headOnly)
             return false
         }
@@ -586,19 +668,24 @@ final class InAppDnisDaemon {
             return false
         }
         if req.pathname == "/api/verify-registration" {
+            let reg = verifyRegistration()
             lock.lock(); let ca = canonicalAddress; let fp = registrationTokenFingerprint; let d = zkDiscoverable; let ep = zkLivenessEpoch; lock.unlock()
             writeJson(fd: fd, status: 200, obj: [
-                "ok": true, "registered": true, "canonicalAddress": ca, "registrationTokenFingerprint": fp,
-                "handshakeMode": "ml-kem-768+x25519+ml-dsa-65", "zkDiscoverable": d, "zkLivenessVerified": true,
-                "zkLivenessEpoch": ep, "genesisVerified": DnisGenesis.verifyCanonical()
+                "ok": true, "registered": reg.registered, "canonicalAddress": ca, "registrationTokenFingerprint": fp,
+                "handshakeMode": "ml-kem-768+x25519+ml-dsa-65", "subProtocols": reg.subProtocols, "zkDiscoverable": d,
+                "zkLivenessVerified": reg.zkLivenessVerified, "zkLivenessEpoch": ep, "zkLivenessProof": reg.proof,
+                "genesisVerified": DnisGenesis.verifyCanonical()
             ], headOnly: headOnly)
             return false
         }
         if req.pathname == "/api/gossip-ping" {
-            lock.lock(); let ca = canonicalAddress; let d = zkDiscoverable; let ep = zkLivenessEpoch; let ph = zkLivenessProofHash; let pc = verifiedPeers.count; lock.unlock()
+            let reg = verifyRegistration()
+            lock.lock(); let ca = canonicalAddress; let d = zkDiscoverable; let ep = zkLivenessEpoch; let ph = zkLivenessProofHash; lock.unlock()
+            let pc = GarlicPeerTransport.shared.knownPeerAddresses.count
             writeJson(fd: fd, status: 200, obj: [
-                "ok": true, "canonicalAddress": ca, "zkDiscoverable": d, "zkLivenessVerified": true,
-                "zkLivenessEpoch": ep, "zkLivenessProofHash": ph, "onlinePeers": pc, "peerCard": buildSignedPeerCard()
+                "ok": true, "canonicalAddress": ca, "zkDiscoverable": d, "zkLivenessVerified": reg.zkLivenessVerified,
+                "zkLivenessEpoch": ep, "zkLivenessProofHash": ph, "zkLivenessProof": reg.proof, "onlinePeers": pc,
+                "peerCard": buildSignedPeerCard()
             ])
             return false
         }
@@ -853,13 +940,14 @@ final class InAppDnisDaemon {
         let headOnly = req.method == "HEAD"
         if req.pathname == "/health" && (req.method == "GET" || headOnly) {
             lock.lock()
-            let nid = ircNetworkId; let ha = ircHostAddress; let sh = ircSessionHash
-            let reg = ircRegisteredWithRouter; let fc = ircFiles.count
+            let ha = ircHostAddress; let sh = ircSessionHash
+            let reg = runningFlag && ircRegisteredWithRouter && services["irc"] != nil
+            let fc = ircFiles.count
             let fb = ircFiles.values.reduce(0) { $0 + $1.data.count }
             lock.unlock()
             writeJson(fd: fd, status: 200, obj: [
                 "ok": true, "service": "dnis-irc", "version": Self.version,
-                "ircNetworkId": nid, "hostAddress": ha, "sessionHash": sh,
+                "ircNetworkId": ha, "hostAddress": "elysium-irc://" + ha, "sessionHash": sh,
                 "registeredWithRouter": reg, "volatileFilesCount": fc, "volatileFilesBytes": fb
             ], headOnly: headOnly)
             return false

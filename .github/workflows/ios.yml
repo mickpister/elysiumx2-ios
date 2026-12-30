@@ -7,7 +7,7 @@ on:
 
 jobs:
   archive:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - run: xcodebuild -project apps/ios/ElysiumX2.xcodeproj -scheme ElysiumX2 -destination "generic/platform=iOS Simulator" -configuration Debug build CODE_SIGNING_ALLOWED=NO
