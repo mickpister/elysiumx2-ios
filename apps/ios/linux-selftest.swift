@@ -966,6 +966,70 @@ enum LinuxSelfTest {
         }
         check("T10 iOS wrapped-origin classification defaults to ordinary", !WrapRuntime.isPqcWrappedOrigin("ordinary.example"))
 
+
+        // Wave 2 iOS: stripExternalConfirmation, per-tab prompt isolation, live InAppDnisDaemon (17777/17778/17780),
+        // real FIPS 204 ML-DSA-65 (1974B SPKI DER + 3309B pqcSignatureHex), discoverability persistence, IRC + 10 MB files, VPN warning.
+        do {
+            let stripped = DnisActionGuard.stripExternalConfirmation("elysium://dnis?action=reset&confirmed=1&x=2")
+            check("Wave2 iOS: stripExternalConfirmation removes confirmed=1", !stripped.contains("confirmed") && stripped.contains("action=reset"))
+
+            let tmpDaemonDir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-inapp-daemon-\(UUID().uuidString)", isDirectory: true)
+            defer {
+                InAppDnisDaemon.shared.stop()
+                DnisGateway.routerBaseOverride = nil
+                DnisGateway.ircBaseOverride = nil
+                DnisGateway.clearStatuses()
+                try? FileManager.default.removeItem(at: tmpDaemonDir)
+            }
+            let started = InAppDnisDaemon.shared.start(storageDir: tmpDaemonDir, gatewayPort: 0, peerPort: 0, ircPort: 0)
+            check("Wave2 iOS: InAppDnisDaemon starts on ephemeral loopback ports", started && InAppDnisDaemon.shared.isRunning)
+            DnisGateway.routerBaseOverride = "http://127.0.0.1:\(InAppDnisDaemon.shared.boundGatewayPort)"
+            DnisGateway.ircBaseOverride = "http://127.0.0.1:\(InAppDnisDaemon.shared.boundIrcPort)"
+
+            let dnisH = DnisOnboardingSession.shared.probeDnisHealth()
+            check("Wave2 iOS: real GET /health on DNIS returns 200 ok=true", dnisH.ok && dnisH.status == 200 && dnisH.service == "dnis-container")
+            let ircH = DnisOnboardingSession.shared.probeIrcHealth()
+            check("Wave2 iOS: real GET /health on IRC returns 200 ok=true", ircH.ok && ircH.status == 200 && ircH.service == "dnis-irc")
+
+            if let pc = dnisH.payload?["peerCard"] as? [String: Any],
+               let card = pc["card"] as? [String: Any],
+               let sig = pc["signature"] as? [String: Any],
+               let pkHex = sig["pqcPublicKeyHex"] as? String,
+               let sigHex = sig["pqcSignatureHex"] as? String,
+               let cardData = try? JSONSerialization.data(withJSONObject: card, options: [.sortedKeys]) {
+                check("Wave2 iOS: ML-DSA-65 pqcPublicKeyHex is 1974B SPKI DER with Node 24 prefix", pkHex.count == 1974 * 2 && pkHex.hasPrefix(InAppDnisDaemon.mlDsa65SpkiPrefixHex))
+                check("Wave2 iOS: ML-DSA-65 pqcSignatureHex is 3309B and verifies", sigHex.count == 3309 * 2 && InAppDnisDaemon.shared.verifyHybridMlDsa65(cardData, envelope: sig, expectedPqcPubHex: pkHex))
+            } else {
+                check("Wave2 iOS: peerCard ML-DSA-65 present", false)
+            }
+
+            check("Wave2 iOS: discoverability GET/POST persists to disk", DnisGateway.getDiscoverability() == false && DnisGateway.setDiscoverability(true) == true && DnisGateway.getDiscoverability() == true && FileManager.default.fileExists(atPath: tmpDaemonDir.appendingPathComponent("zk-discoverability.json").path))
+
+            if let ownParsed = DnisAddress.parse("dnis://\(InAppDnisDaemon.shared.canonicalAddress)"),
+               let badParsed = DnisAddress.parse("dnis://missing.AAAAAAAAAAAAAA") {
+                let liveOwn = DnisGateway.loadLive(ownParsed)
+                let badLoad = DnisGateway.loadLive(badParsed)
+                check("Wave2 iOS: own dnis:// loads view-only live while bad node address fails closed alone", liveOwn.state == .viewOnly && badLoad.state == .failClosed && DnisGateway.statusFor(service: "site", canonical: ownParsed.canonical)?.state == .viewOnly)
+            } else {
+                check("Wave2 iOS: parse own and bad dnis:// addresses", false)
+            }
+
+            if let ircParsed = DnisAddress.parse("elysium-irc://\(InAppDnisDaemon.shared.ircHostAddress)") {
+                let ircPage = DnisGateway.loadLive(ircParsed)
+                check("Wave2 iOS: elysium-irc:// proxies live through /dnis-irc/ with relative ./api/events", ircPage.state == .live && (ircPage.response?.text().contains("./api/events") ?? false))
+            }
+
+            let filePayload = "{\"name\":\"hello.txt\",\"mime\":\"text/plain\",\"dataBase64\":\"\(Data("hello".utf8).base64EncodedString())\"}"
+            let upResp = DnisGateway.request("POST", DnisGateway.ircBase() + "/api/files", body: filePayload)
+            check("Wave2 iOS: IRC volatile file upload succeeds", upResp?.status == 201)
+
+            DnisOnboardingSession.shared.vpnActive = true
+            let dnisHtml = DnisOnboardingSession.shared.renderHtml(currentAddress: nil)
+            let ircHtml = DnisOnboardingSession.shared.renderIrcWizardHtml(status: DnisGateway.ircContainerStatus())
+            check("Wave2 iOS: DNIS & IRC pages render exact VPN warning, ZK toggle, Wiki link, no simulated buttons", dnisHtml.contains(DnisGateway.vpnWarningText) && dnisHtml.contains(DnisGateway.discoverabilityToggleLabel) && dnisHtml.contains(DnisGateway.discoverabilityWikiUrl) && !dnisHtml.contains("Simulate idle/offline") && ircHtml.contains(DnisGateway.vpnWarningText) && ircHtml.contains("Open IRC Chat"))
+            DnisOnboardingSession.shared.vpnActive = false
+        }
+
         if failed > 0 {
             fputs("\(failed) checks failed\n", stderr)
             exit(1)

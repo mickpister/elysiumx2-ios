@@ -2015,9 +2015,16 @@ final class DnisDaemonController {
     }
 
     func confirmation() -> (running: Bool, message: String) {
+        if let h = DnisOnboardingSession.shared.dnisHealth {
+            if h.ok {
+                return (true, "DNIS daemon confirmed running on 127.0.0.1:\(DnisGateway.routerPort) (HTTP 200).")
+            } else {
+                return (false, "DNIS daemon not responding on 127.0.0.1:\(DnisGateway.routerPort) (\(h.error ?? "unreachable")).")
+            }
+        }
         let genesisOk = DnisGenesis.verifyCanonical()
         if !enabled {
-            return (false, "DNIS daemon toggle is off. Browser operates normally without hosting a local DNIS node.")
+            return (false, "DNIS daemon not yet confirmed on 127.0.0.1:\(DnisGateway.routerPort). Press Run Daemon or Confirm Daemon.")
         }
         let st = reconnectState
         if genesisOk && (st == "ONLINE" || st == "SOLO_LOCAL") {
@@ -2271,14 +2278,83 @@ final class DnisOnboardingSession {
         let label: String?
     }
 
+    static let mainTabId = "main"
+
     struct PendingExternalPrompt: Equatable {
         let origin: String
         let action: String
         let url: String
+        let tabId: String
     }
 
     private var _pendingConfirmation: PendingConfirmation?
-    private var _pendingExternalPrompt: PendingExternalPrompt?
+    private var _pendingExternalPrompts: [String: PendingExternalPrompt] = [:]
+    var activeTabId: String = DnisOnboardingSession.mainTabId
+
+    var dnisHealth: DnisGateway.HealthResult?
+    var ircHealth: DnisGateway.HealthResult?
+    var zkDiscoverable: Bool?
+    var discoverabilityNote: String?
+    var vpnActive: Bool = false
+    var proxyActive: Bool = false
+    var ircLabel: String = IrcWizard.defaultLabel
+    var ircPort: Int = DnisGateway.ircPort
+    var daemonStatusNote: String?
+    var ircStatusNote: String?
+    var pendingStartInAppDaemon: Bool = false
+    var pendingOpenIshFallback: String?
+    var pendingPollTarget: String?
+    var pendingOpenUrl: String?
+
+    func takePendingOpenIshFallback() -> String? {
+        mutex.lock(); defer { mutex.unlock() }
+        let s = pendingOpenIshFallback; pendingOpenIshFallback = nil; return s
+    }
+
+    func takePendingPollTarget() -> String? {
+        mutex.lock(); defer { mutex.unlock() }
+        let s = pendingPollTarget; pendingPollTarget = nil; return s
+    }
+
+    func takePendingOpenUrl() -> String? {
+        mutex.lock(); defer { mutex.unlock() }
+        let s = pendingOpenUrl; pendingOpenUrl = nil; return s
+    }
+
+    @discardableResult
+    func probeDnisHealth() -> DnisGateway.HealthResult {
+        let h = DnisGateway.dnisHealth()
+        mutex.lock()
+        dnisHealth = h
+        if h.ok {
+            if let disc = h.payload?["zkDiscoverable"] as? Bool { zkDiscoverable = disc }
+            daemonStatusNote = "Confirmed live on 127.0.0.1:\(DnisGateway.routerPort) (HTTP 200)."
+        } else {
+            daemonStatusNote = "Daemon not reachable on 127.0.0.1:\(DnisGateway.routerPort): \(h.error ?? "no response")"
+        }
+        mutex.unlock()
+        if h.ok { DnisDaemonController.shared.setEnabled(true) }
+        return h
+    }
+
+    @discardableResult
+    func probeIrcHealth() -> DnisGateway.HealthResult {
+        let h = DnisGateway.ircHealth()
+        mutex.lock()
+        ircHealth = h
+        ircStatusNote = h.ok
+            ? "Confirmed live on 127.0.0.1:\(DnisGateway.ircPort) (HTTP 200)."
+            : "IRC daemon not reachable on 127.0.0.1:\(DnisGateway.ircPort): \(h.error ?? "no response")"
+        mutex.unlock()
+        return h
+    }
+
+    func refreshGatewayState() {
+        let h = probeDnisHealth()
+        if h.ok && zkDiscoverable == nil {
+            zkDiscoverable = DnisGateway.getDiscoverability()
+        }
+    }
 
     var pendingConfirmation: PendingConfirmation? {
         get { mutex.lock(); defer { mutex.unlock() }; return _pendingConfirmation }
@@ -2286,14 +2362,24 @@ final class DnisOnboardingSession {
     }
 
     var pendingExternalPrompt: PendingExternalPrompt? {
-        get { mutex.lock(); defer { mutex.unlock() }; return _pendingExternalPrompt }
-        set { mutex.lock(); defer { mutex.unlock() }; _pendingExternalPrompt = newValue }
+        get { mutex.lock(); defer { mutex.unlock() }; return _pendingExternalPrompts[activeTabId] }
+        set {
+            mutex.lock(); defer { mutex.unlock() }
+            if let v = newValue { _pendingExternalPrompts[activeTabId] = v } else { _pendingExternalPrompts.removeValue(forKey: activeTabId) }
+        }
     }
 
-    func requestExternalPrompt(origin: String, action: String, url: String) {
-        if DnisActionGuard.isExportAction(url) { return }
+    func pendingExternalPromptFor(_ tabId: String) -> PendingExternalPrompt? {
         mutex.lock(); defer { mutex.unlock() }
-        _pendingExternalPrompt = PendingExternalPrompt(origin: origin, action: action, url: url)
+        return _pendingExternalPrompts[tabId]
+    }
+
+    func requestExternalPrompt(origin: String, action: String, url: String, tabId: String? = nil) {
+        let sanitized = DnisActionGuard.stripExternalConfirmation(url)
+        if DnisActionGuard.isExportAction(sanitized) { return }
+        mutex.lock(); defer { mutex.unlock() }
+        let targetTab = tabId ?? activeTabId
+        _pendingExternalPrompts[targetTab] = PendingExternalPrompt(origin: origin, action: action, url: sanitized, tabId: targetTab)
     }
 
     func resetWizard() {
@@ -2307,7 +2393,7 @@ final class DnisOnboardingSession {
         latest = nil
         lastError = nil
         _pendingConfirmation = nil
-        _pendingExternalPrompt = nil
+        _pendingExternalPrompts.removeAll()
     }
 
     var result: DnisOnboardingResult? {
@@ -2466,15 +2552,35 @@ final class DnisOnboardingSession {
             }
             html += "<div class='card' id='dnis-replace-confirm' style='border:2px solid #c62828'><h3 style='color:#e5534b'>Confirm replacing existing DNIS identity</h3><p>You already have an active DNIS identity (<code>\(e(currentId))</code>). Continuing will \(verb) your existing keys and credentials. Export your keys first if you want to keep a backup.</p>\(exportButtonsHtml(actionToken))<p><a href='\(wizardAct(actionToken, confirmQuery))'><strong>Confirm \(conf.action == "reset" ? "Reset Identity" : "Replace Identity")</strong></a> · <a href='\(wizardAct(actionToken, "action=cancel-confirm"))'>Cancel</a></p></div>"
         }
+        html += vpnWarningHtml()
+        html += discoverabilityToggleHtml(actionToken)
+        html += "<p><a href='elysium://irc'><strong>Open isolated BusyBox IRC container wizard (elysium://irc)</strong></a></p>"
         html += preparationBannerHtml()
         let r = result
+        let liveOk = dnisHealth?.ok == true
+        let bgOn = InAppDnisDaemon.shared.keepAliveBackground
         html += """
         <div class="card">
-          <h3>Step 1 · Optional DNIS Daemon Toggle</h3>
-          <p>Daemon: <strong>\(daemon.enabled ? "ON" : "OFF (default)")</strong> · Reconnect state: <strong>\(e(daemon.reconnectState))</strong></p>
+          <h3>Step 1 · DNIS Daemon (In-App + iSH Fallback)</h3>
+          <p>Live /health (127.0.0.1:17777): <strong style="color:\(liveOk ? "#1F8A3B" : "#e5534b")">\(liveOk ? "CONFIRMED RUNNING (HTTP 200)" : "NOT REACHABLE")</strong> · Clearnet IP fallback: <strong>disabled</strong></p>
           <p class="muted">\(e(confirm.message))</p>
-          <p>\(daemon.enabled ? "<a href='elysium://dnis?token=\(DnisOnboardingSession.escapeHtml(actionToken))&daemon=off'>Turn DNIS daemon OFF</a>" : "<a href='elysium://dnis?token=\(DnisOnboardingSession.escapeHtml(actionToken))&daemon=on'>Turn DNIS daemon ON</a>")
-             \(daemon.enabled ? " · <a href='elysium://dnis?token=\(DnisOnboardingSession.escapeHtml(actionToken))&reconnect=peers'>Resume (peers online)</a> · <a href='elysium://dnis?token=\(DnisOnboardingSession.escapeHtml(actionToken))&reconnect=solo'>Resume (solo)</a> · <a href='elysium://dnis?token=\(DnisOnboardingSession.escapeHtml(actionToken))&offline=1'>Simulate idle/offline</a>" : "")</p>
+          \(daemonStatusNote.map { "<p class='muted'>" + e($0) + "</p>" } ?? "")
+          <p>
+            <a href="\(wizardAct(actionToken, "action=run-daemon"))"><strong>Run Daemon</strong></a> ·
+            <a href="\(wizardAct(actionToken, "action=confirm-daemon"))"><strong>Confirm Daemon</strong></a> ·
+            <a href="\(wizardAct(actionToken, "action=refresh-status"))">Refresh status</a>
+          </p>
+          <p>
+            Keep daemon running in background: <strong>\(bgOn ? "ON" : "OFF (default)")</strong> —
+            <a href="\(wizardAct(actionToken, "action=toggle-bg-keepalive&amp;enabled=" + (bgOn ? "0" : "1")))">\(bgOn ? "Turn OFF" : "Turn ON")</a>
+          </p>
+          <p class="muted">Battery note: keeping the daemon active in background uses extra battery on sideloaded iOS. When OFF, ElysiumX² uses iOS BGAppRefreshTask to renew temporary Zero-Knowledge liveness proofs automatically.</p>
+          <p>
+            <a href="\(wizardAct(actionToken, "action=run-ish-fallback"))">Open iSH (fallback)</a> ·
+            <a href="\(wizardAct(actionToken, "action=export&amp;what=script"))">Export install.sh</a> ·
+            <a href="\(wizardAct(actionToken, "action=copy-script"))">Copy script</a>
+          </p>
+          <p class="muted">Primary mode runs the DNIS &amp; IRC daemon automatically inside ElysiumX². iSH fallback (iOS forbids one app from auto-launching another app's process): tapping Open iSH copies <code>install.sh</code> and opens iSH — paste into <code>install.sh</code> and run <code>sh install.sh</code>, then press Confirm Daemon.</p>
         """
         if let a = daemon.lastAudit, daemon.enabled {
             html += "<pre>state history: \(e(a.stateHistory.joined(separator: " → ")))\nsockets opened before local validation: \(a.socketsOpenedBeforeValidation)\nclearnet probes: \(a.clearnetProbesAttempted) · clearnet fallback: \(a.clearnetFallbackUsed)\nfresh ephemeral garlic hops: \(a.freshHopIds.count)\nbackoff: \(a.backoffMs) ms\n\(e(a.reason))</pre>"
@@ -2551,6 +2657,95 @@ final class DnisOnboardingSession {
         return html
     }
 
+    func vpnWarningHtml() -> String {
+        let e = DnisOnboardingSession.escapeHtml
+        let active = vpnActive || proxyActive
+        let border = active ? "2px solid #c62828" : "1px solid #c47b00"
+        let title = (vpnActive && proxyActive) ? "⚠ VPN and Proxy Detected" : (vpnActive ? "⚠ Active VPN Detected" : (proxyActive ? "⚠ Active Proxy Detected" : "VPN / Proxy Notice"))
+        return "<div class='card' id='vpn-proxy-warning' style='border:\(border)'><h3 style='color:\(active ? "#e5534b" : "#c47b00")'>\(title)</h3><p>\(e(DnisGateway.vpnWarningText))</p></div>"
+    }
+
+    func discoverabilityToggleHtml(_ actionToken: String) -> String {
+        let e = DnisOnboardingSession.escapeHtml
+        let stateStr: String
+        switch zkDiscoverable {
+        case .some(true): stateStr = "Yes (discoverable)"
+        case .some(false): stateStr = "No (local / direct-invite only)"
+        case .none: stateStr = "unknown (local DNIS router not reachable)"
+        }
+        return """
+        <div class="card" id="zk-discoverability">
+          <h3>\(e(DnisGateway.discoverabilityToggleLabel))</h3>
+          <p>Current state: <strong>\(stateStr)</strong></p>
+          <p>
+            <a href="\(wizardAct(actionToken, "action=discoverability&amp;approved=1"))"><strong>Yes</strong></a> ·
+            <a href="\(wizardAct(actionToken, "action=discoverability&amp;approved=0"))"><strong>No</strong></a> ·
+            <a href="\(wizardAct(actionToken, "action=discoverability-refresh"))">Refresh</a>
+          </p>
+          \(discoverabilityNote.map { "<p class='muted'>" + e($0) + "</p>" } ?? "")
+          <p class="muted">Choosing Yes lets this node broadcast ZK-verified liveness and its node address through gossip; choosing No keeps it local / direct-invite only. <a href="\(DnisGateway.discoverabilityWikiUrl)">Learn more: Zero-Knowledge Discoverability and Gossip</a></p>
+        </div>
+        """
+    }
+
+    func renderIrcWizardHtml(status: DnisGateway.IrcStatus, actionToken: String = DnisActionGuard.token()) -> String {
+        let e = DnisOnboardingSession.escapeHtml
+        func ircAct(_ q: String) -> String { "elysium://irc?token=\(e(actionToken))&amp;\(q)" }
+        let healthy = (status.health?.ok == true) || status.running
+        var html = vpnWarningHtml()
+        if let err = lastError { html += "<div class='card' style='color:#e5534b'>\(e(err))</div>" }
+        if let note = lastExportNote { html += "<div class='card' style='color:#1F8A3B'>\(e(note))</div>" }
+        html += """
+        <div class="card" style="border:2px solid #c47b00">
+          <h3 style="color:#c47b00">⚠ \(e(IrcWizard.preparationNotice))</h3>
+        </div>
+        <div class="card">
+          <h3>Isolated BusyBox IRC Container</h3>
+          <p>Container root: <code>~/\(IrcWizard.containerDirname)/\(e(ircLabel))/busybox-root/</code> (completely separate from <code>~/.elysiumx2-dnis/&lt;label&gt;</code>).</p>
+          <p>Node address: <code>\(e(IrcWizard.hostAddress(ircLabel)))</code></p>
+          <p><strong>\(e(IrcWizard.soleAdminNotice))</strong></p>
+          <p>\(e(IrcWizard.volatileFilesNotice))</p>
+        </div>
+        <div class="card">
+          <h3>IRC Daemon Control &amp; Status (127.0.0.1:\(ircPort))</h3>
+          <p>\(healthy ? "<strong style='color:#1F8A3B'>✓ IRC container confirmed running (HTTP 200).</strong>" : "<strong style='color:#e5534b'>" + e(status.health?.error ?? "No IRC container responding on 127.0.0.1:\(ircPort) yet.") + "</strong>")</p>
+          \(ircStatusNote.map { "<p class='muted'>" + e($0) + "</p>" } ?? "")
+          <p>
+            <a href="\(ircAct("action=irc-run-daemon"))"><strong>Run Daemon</strong></a> ·
+            <a href="\(ircAct("action=irc-confirm-daemon"))"><strong>Confirm Daemon</strong></a> ·
+            <a href="\(ircAct("action=irc-refresh"))">Refresh status</a>
+            \(healthy ? " · <a href='" + ircAct("action=irc-open-chat") + "'><strong>Open IRC Chat</strong></a>" : "")
+          </p>
+          <p>
+            <a href="\(ircAct("action=irc-run-ish"))">Open iSH (fallback)</a> ·
+            <a href="\(ircAct("action=irc-export-script"))">Export install.sh</a> ·
+            <a href="\(ircAct("action=irc-copy-script"))">Copy script</a>
+          </p>
+          <ol class="muted">
+            <li>Primary mode runs the isolated IRC daemon automatically inside ElysiumX².</li>
+            <li>iSH fallback: tap Open iSH (copies <code>install.sh</code> and opens iSH), or tap Export install.sh / Copy script.</li>
+            <li>In iSH Shell run: <code>cat &gt; install.sh</code>, paste, Ctrl-D, then <code>sh install.sh</code>, and press Confirm Daemon.</li>
+          </ol>
+        </div>
+        <div class="card">
+          <h3>Prepare IRC Parameters</h3>
+          <form action="elysium://irc" method="get">
+            <input type="hidden" name="token" value="\(e(actionToken))">
+            <input type="hidden" name="action" value="irc-prepare">
+            <input name="label" value="\(e(ircLabel))" placeholder="label">
+            <input name="port" value="\(ircPort)">
+            <button type="submit">Prepare</button>
+          </form>
+        </div>
+        <div class="card">
+          <h3>IRC install.sh (iOS - iSH Fallback)</h3>
+          <pre>\(e(IrcWizard.buildIshScript(label: ircLabel, port: ircPort)))</pre>
+        </div>
+        <p><a href="elysium://dnis">Back to DNIS &amp; BusyBox onboarding</a></p>
+        """
+        return html
+    }
+
     func handleWizardAction(_ action: String, _ v: (String) -> String?) {
         let session = self
         switch action {
@@ -2609,10 +2804,76 @@ final class DnisOnboardingSession {
             let prompt = pendingExternalPrompt
             pendingExternalPrompt = nil
             if let prompt, !DnisActionGuard.isExportAction(prompt.url) {
-                handle(url: prompt.url)
+                handle(url: DnisActionGuard.stripExternalConfirmation(prompt.url))
             }
         case "deny-external":
             pendingExternalPrompt = nil
+        case "run-daemon":
+            pendingStartInAppDaemon = true
+            pendingPollTarget = "dnis"
+            daemonStatusNote = "Starting in-app DNIS & IRC daemon (127.0.0.1:17777 / 17780) and polling /health..."
+        case "confirm-daemon", "refresh-status":
+            _ = probeDnisHealth()
+        case "toggle-bg-keepalive":
+            InAppDnisDaemon.shared.keepAliveBackground = (v("enabled") == "1")
+            daemonStatusNote = InAppDnisDaemon.shared.keepAliveBackground
+                ? "Background keep-alive enabled (uses extra battery on sideloaded iOS)."
+                : "Background keep-alive disabled; BGAppRefreshTask renews ZK liveness proofs."
+        case "run-ish-fallback":
+            let script: String
+            if let r = result {
+                script = DnisWizard.buildScript(DnisWizard.paramsFor(r, flavor: selectedFlavor, tierMb: r.sshCredentials.nameCard.tierMb))
+            } else {
+                script = "curl -fsSL https://raw.githubusercontent.com/mickpister/elysiumx2-dnis-container/main/scripts/install.sh | sh"
+            }
+            pendingClipboardScript = script
+            pendingOpenIshFallback = script
+            pendingPollTarget = "dnis"
+            daemonStatusNote = "Copied install.sh and opening iSH (iOS cannot auto-run another app's process). Run sh install.sh in iSH, then wait for /health."
+        case "discoverability":
+            let approved = v("approved") == "1"
+            let res = DnisGateway.setDiscoverability(approved)
+            zkDiscoverable = res ?? DnisGateway.getDiscoverability()
+            if let res {
+                discoverabilityNote = res ? "Approved Network Discoverability over Zero-Knowledge: Yes" : "Approved Network Discoverability over Zero-Knowledge: No"
+            } else {
+                discoverabilityNote = "Local DNIS router at 127.0.0.1:17777 is not reachable; discoverability was not changed."
+            }
+        case "discoverability-refresh":
+            zkDiscoverable = DnisGateway.getDiscoverability()
+            discoverabilityNote = zkDiscoverable == nil ? "Local DNIS router at 127.0.0.1:17777 is not reachable." : nil
+        case "irc-prepare":
+            ircLabel = IrcWizard.sanitizeLabel(v("label") ?? ircLabel)
+            ircPort = IrcWizard.normalizePort(v("port").flatMap { Int($0) })
+        case "irc-run-daemon":
+            pendingStartInAppDaemon = true
+            pendingPollTarget = "irc"
+            ircStatusNote = "Starting in-app isolated IRC daemon (127.0.0.1:\(ircPort)) and polling /health..."
+        case "irc-confirm-daemon", "irc-refresh":
+            _ = probeIrcHealth()
+        case "irc-run-ish":
+            let script = IrcWizard.buildIshScript(label: ircLabel, port: ircPort)
+            pendingClipboardScript = script
+            pendingOpenIshFallback = script
+            pendingPollTarget = "irc"
+            ircStatusNote = "Copied IRC install.sh and opening iSH (iOS cannot auto-run another app's process)."
+        case "irc-copy-script":
+            pendingClipboardScript = IrcWizard.buildIshScript(label: ircLabel, port: ircPort)
+            lastExportNote = "IRC install.sh copied. Paste into iSH if using the external fallback, then clear your clipboard."
+        case "irc-export-script":
+            pendingExport = IrcWizard.exportInstallScript(label: ircLabel, port: ircPort)
+            lastExportNote = "Choose Save to Files in the share sheet to save the IRC install.sh."
+        case "irc-open-chat":
+            let h = probeIrcHealth()
+            if h.ok {
+                if let hostAddr = h.payload?["hostAddress"] as? String, !hostAddr.isEmpty {
+                    pendingOpenUrl = "elysium-irc://\(hostAddr)/"
+                } else {
+                    pendingOpenUrl = "http://127.0.0.1:\(ircPort)/"
+                }
+            } else {
+                lastError = "IRC daemon is not responding on 127.0.0.1:\(ircPort). Press Run Daemon first."
+            }
         default:
             break
         }
@@ -2643,6 +2904,42 @@ final class DnisOnboardingSession {
 
 /// DNIS page rendering for a navigated distributed address (fail-closed when the daemon is off/offline).
 enum DnisSiteRenderer {
+    static func renderLiveHtml(load: DnisGateway.LiveLoad, checks: DnisGateway.RouterChecks?) -> (title: String, html: String, isRawDocument: Bool) {
+        let e = DnisOnboardingSession.escapeHtml
+        if load.state != .failClosed, let resp = load.response {
+            let ct = (resp.header("content-type") ?? "text/html").lowercased()
+            let headersList = resp.dnisHeaders.sorted { $0.key < $1.key }.map { "\(e($0.key)): \(e($0.value))" }.joined(separator: " · ")
+            let banner = load.state == .viewOnly
+                ? "<div style='background:#1F3A26;color:#E8EAED;padding:8px 12px;font-size:12px;font-family:-apple-system,sans-serif'>View-only default network page · \(headersList)</div>"
+                : (headersList.isEmpty ? "" : "<div style='background:#1B2028;color:#9AA0A6;padding:6px 12px;font-size:11px;font-family:-apple-system,sans-serif'>\(headersList)</div>")
+            if ct.contains("text/html") {
+                let raw = resp.text()
+                if let bodyIdx = raw.range(of: "<body", options: .caseInsensitive),
+                   let closeIdx = raw[bodyIdx.lowerBound...].range(of: ">") {
+                    var injected = raw
+                    injected.insert(contentsOf: banner, at: closeIdx.upperBound)
+                    return ("DNIS · \(load.parsed.canonical)", injected, true)
+                }
+                return ("DNIS · \(load.parsed.canonical)", banner + raw, true)
+            }
+            return ("DNIS · \(load.parsed.canonical)", banner + "<pre>" + e(resp.text()) + "</pre>", false)
+        }
+        var body = "<div class='card' id='dnis-fail-closed' style='border:2px solid #c62828'><h3 style='color:#e5534b'>Fail-closed: \(e(load.parsed.scheme))://\(e(load.parsed.canonical))</h3>"
+        body += "<p>\(e(load.reason))</p>"
+        if let resp = load.response {
+            body += "<p class='muted'>Gateway HTTP status: \(resp.status)</p><pre>\(e(String(resp.text().prefix(1500))))</pre>"
+        }
+        body += "<p class='muted'>Only this node address is affected; every other DNIS node address, IRC container and normal website keeps working.</p></div>"
+        if let checks {
+            body += "<div class='card'><h3>Local DNIS router checks (127.0.0.1:17777)</h3>"
+            body += "<p><code>/api/verify-registration</code>: \(checks.registration == nil ? "unreachable" : "ok")</p>"
+            body += "<p><code>/api/gossip-ping</code>: \(checks.gossip == nil ? "unreachable" : "ok")</p>"
+            body += "<p><code>/api/ip-replacement-table</code>: \(checks.replacementTable == nil ? "unreachable" : "ok")</p></div>"
+        }
+        body += "<p><a href='elysium://dnis'>Open DNIS &amp; BusyBox onboarding</a></p>"
+        return ("DNIS · \(load.parsed.canonical)", body, false)
+    }
+
     static func statusHtml(address: String) -> (title: String, body: String) {
         let e = DnisOnboardingSession.escapeHtml
         guard let parsed = DnisAddress.parse(address) else {
@@ -2690,11 +2987,19 @@ enum DnisActionGuard {
 
     struct Source {
         var isMainFrame: Bool = true
-        /// URL of the page / origin that initiated the navigation (nil when unknown).
         var initiatorUrl: String? = nil
         var referrer: String? = nil
-        /// True for omnibox / menu / native UI navigation, which is never initiated by a web page.
         var userInitiated: Bool = false
+        var tabId: String = DnisOnboardingSession.mainTabId
+    }
+
+    /// Removes confirmed=1 (and any confirmed= parameter) from externally initiated DNIS URLs so
+    /// an external website can never bypass the in-browser identity replacement confirmation.
+    static func stripExternalConfirmation(_ url: String) -> String {
+        guard var comps = URLComponents(string: url), let items = comps.queryItems, !items.isEmpty else { return url }
+        let filtered = items.filter { $0.name.lowercased() != "confirmed" }
+        comps.queryItems = filtered.isEmpty ? nil : filtered
+        return comps.string ?? url
     }
 
     private static let mutex = NSLock()
@@ -2731,6 +3036,7 @@ enum DnisActionGuard {
     static func isDnisUrl(_ url: String) -> Bool {
         let lower = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return lower == "elysium://dnis" || lower.hasPrefix("elysium://dnis?") || lower.hasPrefix("elysium://dnis/") || lower.hasPrefix("elysium://dnis#")
+            || lower == "elysium://irc" || lower.hasPrefix("elysium://irc?") || lower.hasPrefix("elysium://irc/") || lower.hasPrefix("elysium://irc#")
     }
 
     /// True for elysium://dnis URLs that request a state-changing action.
@@ -2821,10 +3127,12 @@ enum DnisActionGuard {
             DnisOnboardingSession.shared.handle(url: url)
             lastRejected = nil
         } else if decision.needsPrompt {
+            let sanitized = stripExternalConfirmation(url)
             DnisOnboardingSession.shared.requestExternalPrompt(
                 origin: decision.requestingOrigin ?? "external website",
-                action: actionSummary(url),
-                url: url
+                action: actionSummary(sanitized),
+                url: sanitized,
+                tabId: source.tabId
             )
             lastRejected = nil
         } else {

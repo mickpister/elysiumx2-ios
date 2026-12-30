@@ -102,45 +102,27 @@ final class WrapSession {
 }
 
 enum WrapRuntime {
+    /// Wave 2: mode recorded when an already-discovered wrapper's handshake fails (non-200, transport failure,
+    /// or unparseable reply). Always FAIL_CLOSED, scoped to the single host whose handshake failed.
+    static let discoveredHandshakeFailureMode = "FAIL_CLOSED"
+
     /// T10: true only for origins served through the two-party PQC tunnel.
     static func isPqcWrappedOrigin(_ host: String) -> Bool {
         let mode = WrapRuntime.modes[host.lowercased()]
         return mode == "TWO_PARTY_PQC" || mode == "IPFS_EXPIRED"
     }
-    /// T10: ordinary (non-wrapped) site cookies kept by the origin client, since custom-scheme responses
-    /// cannot rely on WebKit's cookie store. Keyed by host.
-    private static let ordinaryLock = NSLock()
-    private static var ordinaryCookies: [String: [String: String]] = [:]
-
+    /// T10 / Wave 2: ordinary (non-wrapped) site cookies live in OrdinaryCookieJar, which keeps Domain, Path,
+    /// Secure and Expires/Max-Age attributes, survives redirects and app restarts (persistent cookies), and
+    /// merges script-set cookies. Kept for source compatibility with earlier call sites (host-only lookup).
     static func rememberOrdinaryCookies(host: String, response: HTTPURLResponse) {
         guard !isPqcWrappedOrigin(host) else { return }
-        var found: [(String, String)] = []
-        for (key, value) in response.allHeaderFields where String(describing: key).lowercased() == "set-cookie" {
-            let raw = String(describing: value)
-            // Multiple Set-Cookie headers may be folded with commas; split only before a new cookie pair.
-            for piece in raw.components(separatedBy: ", ") {
-                let pair = piece.split(separator: ";", maxSplits: 1).first.map(String.init) ?? piece
-                let parts = pair.split(separator: "=", maxSplits: 1)
-                guard parts.count == 2 else { continue }
-                let name = parts[0].trimmingCharacters(in: .whitespaces)
-                if name.contains(" ") && !found.isEmpty { continue }
-                let expired = piece.lowercased().contains("max-age=0")
-                found.append((name, expired ? "" : parts[1].trimmingCharacters(in: .whitespaces)))
-            }
-        }
-        guard !found.isEmpty else { return }
-        ordinaryLock.lock(); defer { ordinaryLock.unlock() }
-        var jar = ordinaryCookies[host] ?? [:]
-        for (n, v) in found {
-            if v.isEmpty { jar.removeValue(forKey: n) } else { jar[n] = v }
-        }
-        ordinaryCookies[host] = jar
+        let scheme = (response.url?.scheme?.lowercased() == "http") ? "http" : "https"
+        let url = response.url ?? URL(string: "\(scheme)://\(host)/")!
+        OrdinaryCookieJar.store(response: response, url: url)
     }
 
     static func ordinaryCookieHeader(host: String) -> String? {
-        ordinaryLock.lock(); defer { ordinaryLock.unlock() }
-        guard let jar = ordinaryCookies[host], !jar.isEmpty else { return nil }
-        return jar.keys.sorted().map { "\($0)=\(jar[$0]!)" }.joined(separator: "; ")
+        OrdinaryCookieJar.cookieHeader(for: URL(string: "https://\(host)/")!)
     }
 
     static var sessions: [String: WrapSession] = [:]
@@ -542,15 +524,27 @@ enum WrapRuntime {
         request.setValue(host, forHTTPHeaderField: "Host")
         session.dataTask(with: request) { data, response, _ in
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                modes[host] = "UNIDIRECTIONAL"
+                // Wave 2: discovery already proved this host runs a PQC wrapper, so a non-200 (or failed)
+                // handshake is a downgrade attempt / broken wrapper: fail closed for THIS host only.
+                // modes is keyed per host, so every other host, IP and tab is unaffected.
+                modes[host] = discoveredHandshakeFailureMode
+                sessions[host] = nil
                 completion(nil)
                 return
             }
-            let respJson = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-            let directionalNonces = (respJson?["directional_nonces"] as? Bool) == true
+            // Wave 2: an unparseable or non-object 200 handshake reply from a discovered wrapper fails closed
+            // for this host only (never treated as an empty reply).
+            guard let respJson = data.flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) else {
+                modes[host] = discoveredHandshakeFailureMode
+                sessions[host] = nil
+                completion(nil)
+                return
+            }
+            let respJsonOptional: [String: Any]? = respJson
+            let directionalNonces = (respJsonOptional?["directional_nonces"] as? Bool) == true
             // N10: once the server states its TLS secret mode, the newer handshake fields it implies are required.
-            let ssTlsMode = (respJson?["ss_tls_mode"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            let serverX25519Offered = ((respJson?["server_x25519_pub"] as? String) ?? "").isEmpty == false
+            let ssTlsMode = (respJsonOptional?["ss_tls_mode"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let serverX25519Offered = ((respJsonOptional?["server_x25519_pub"] as? String) ?? "").isEmpty == false
             if ssTlsMode == "x25519_ephemeral" && !serverX25519Offered {
                 modes[host] = "FAIL_CLOSED"
                 completion(nil)
@@ -561,7 +555,7 @@ enum WrapRuntime {
                 completion(nil)
                 return
             }
-            if let echoedSid = respJson?["sid"] as? String, echoedSid.lowercased() != sid.hex.lowercased() {
+            if let echoedSid = respJsonOptional?["sid"] as? String, echoedSid.lowercased() != sid.hex.lowercased() {
                 modes[host] = "FAIL_CLOSED"
                 completion(nil)
                 return
@@ -571,7 +565,7 @@ enum WrapRuntime {
             material.append(sid)
             var usedX25519 = false
             #if canImport(CryptoKit)
-            if let serverPubB64 = respJson?["server_x25519_pub"] as? String, !serverPubB64.isEmpty {
+            if let serverPubB64 = respJsonOptional?["server_x25519_pub"] as? String, !serverPubB64.isEmpty {
                 guard let serverPubRaw = Data(base64Encoded: serverPubB64),
                       let serverPub = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: serverPubRaw),
                       let shared = try? clientX25519.sharedSecretFromKeyAgreement(with: serverPub) else {
@@ -598,7 +592,7 @@ enum WrapRuntime {
             let prk = VaultCrypto.hkdfExtract(salt: sid, ikm: ikm)
             let kSess = VaultCrypto.hkdfExpand(prk: prk, info: Data("ELYSIUMX2-SESS-V1".utf8), length: 32)
             // N10: verify sync_mac under kSync when the server offers it (older servers omit it).
-            if let offeredB64 = respJson?["sync_mac"] as? String, !offeredB64.isEmpty {
+            if let offeredB64 = respJsonOptional?["sync_mac"] as? String, !offeredB64.isEmpty {
                 let kSync = VaultCrypto.hkdfExpand(prk: prk, info: Data("ELYSIUMX2-SYNC-V1".utf8), length: 32)
                 var macInput = sid
                 var n0 = UInt64(0).bigEndian
@@ -613,18 +607,18 @@ enum WrapRuntime {
                 }
             }
             // N10: verify the ML-DSA-65 server_hs_sig over the negotiated reply fields when advertised or present.
-            let hsSigB64 = (respJson?["server_hs_sig"] as? String) ?? ""
+            let hsSigB64 = (respJsonOptional?["server_hs_sig"] as? String) ?? ""
             let advertisesHsSig = ((doc["handshake_capabilities"] as? [String: Any])?["server_hs_sig"] as? Bool) == true
             if advertisesHsSig || !hsSigB64.isEmpty {
-                let window = (respJson?["window"] as? NSNumber)?.intValue ?? 64
+                let window = (respJsonOptional?["window"] as? NSNumber)?.intValue ?? 64
                 let canonical = [
                     "ELYSIUMX2-SERVER-HS-V2",
                     sid.hex.lowercased(),
                     VaultCrypto.sha3_256(pkTls).hex.lowercased(),
-                    (respJson?["aead"] as? String) ?? "",
+                    (respJsonOptional?["aead"] as? String) ?? "",
                     ssTlsMode ?? "pk_tls_bind",
                     directionalNonces ? "1" : "0",
-                    (respJson?["server_x25519_pub"] as? String) ?? "",
+                    (respJsonOptional?["server_x25519_pub"] as? String) ?? "",
                     String(window),
                 ].joined(separator: "|")
                 let digest = VaultCrypto.sha3_256(Data(canonical.utf8))

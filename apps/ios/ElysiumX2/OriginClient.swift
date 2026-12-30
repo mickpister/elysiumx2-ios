@@ -210,8 +210,9 @@ final class OriginClient: NSObject, URLSessionDataDelegate, URLSessionTaskDelega
             if let cookie = model.pqc.recallCookies(host: host) {
                 request.setValue(cookie, forHTTPHeaderField: "Cookie")
             }
-        } else if let cookie = WrapRuntime.ordinaryCookieHeader(host: host) ?? incomingCookie, !cookie.isEmpty {
-            // T10: ordinary sites send their normal cookies, including on POST form submissions.
+        } else if let cookie = OrdinaryCookieJar.mergedCookieHeader(for: url, incoming: incomingCookie), !cookie.isEmpty {
+            // T10 / Wave 2: ordinary sites send their normal cookies (Domain/Path/Secure matched for this URL,
+            // merged with any cookie WebKit attached), including on POST form submissions and every redirect hop.
             request.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
         var task: URLSessionDataTask!
@@ -244,9 +245,9 @@ final class OriginClient: NSObject, URLSessionDataDelegate, URLSessionTaskDelega
                     return
                 }
                 self.sealResponseCookies(http, host: host, model: model)
-                WrapRuntime.rememberOrdinaryCookies(host: host, response: http)
-            } else {
-                WrapRuntime.rememberOrdinaryCookies(host: host, response: http)
+                if !WrapRuntime.isPqcWrappedOrigin(host) { OrdinaryCookieJar.store(response: http, url: url) }
+            } else if !WrapRuntime.isPqcWrappedOrigin(host) {
+                OrdinaryCookieJar.store(response: http, url: url)
             }
             var out: [String: String] = [:]
             for (key, value) in http.allHeaderFields {
@@ -513,7 +514,9 @@ final class OriginSchemeHandler: NSObject, WKURLSchemeHandler {
         for (key, value) in urlSchemeTask.request.allHTTPHeaderFields ?? [:] {
             headers[key] = value
         }
-        OriginClient.shared.fetch(url: real, method: method, headers: headers, body: urlSchemeTask.request.httpBody, pageURL: real.absoluteString) { [weak self] result in
+        // Wave 2: pass the real main-document URL so page-scoped decisions see the page, not the subresource.
+        let pageURL = urlSchemeTask.request.mainDocumentURL.map { OriginRewrite.display($0) } ?? real.absoluteString
+        OriginClient.shared.fetch(url: real, method: method, headers: headers, body: urlSchemeTask.request.httpBody, pageURL: pageURL) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self, self.activeTasks.remove(taskKey) != nil else { return }
                 guard let result else {

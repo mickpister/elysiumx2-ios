@@ -26,6 +26,35 @@
   <dict>
     <key>NSAllowsArbitraryLoads</key>
     <false/>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
   </dict>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>com.elysiumx2.browser.dnis</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>dnis</string>
+        <string>elysium-irc</string>
+        <string>gopher</string>
+        <string>elysium</string>
+      </array>
+    </dict>
+  </array>
+  <key>LSApplicationQueriesSchemes</key>
+  <array>
+    <string>ish</string>
+  </array>
+  <key>UIBackgroundModes</key>
+  <array>
+    <string>fetch</string>
+    <string>processing</string>
+  </array>
+  <key>BGTaskSchedulerPermittedIdentifiers</key>
+  <array>
+    <string>com.elysiumx2.browser.dnis.liveness</string>
+  </array>
 </dict>
 </plist>

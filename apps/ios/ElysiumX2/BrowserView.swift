@@ -3,6 +3,7 @@ import UIKit
 #endif
 import SwiftUI
 import WebKit
+import Network
 import Security
 
 enum SearchMode: String {
@@ -484,6 +485,7 @@ struct BrowserView: View {
                             menuRow("Password Vault") { vaultOpen = true; menuOpen = false }
                             menuRow("PQC Security & Lock") { model.openInternal("elysium://pqc"); menuOpen = false }
                             menuRow("DNIS Distributed Network & BusyBox") { model.openInternal("elysium://dnis"); menuOpen = false }
+                            menuRow("DNIS IRC Chat (elysium://irc)") { model.openInternal("elysium://irc"); menuOpen = false }
                             menuRow("15-DNS Resolvers") { model.openInternal("elysium://dns"); menuOpen = false }
                             menuRow("Tracker Shield") { model.openInternal("elysium://shield"); menuOpen = false }
                             menuRow("Cookie Vault") { model.openInternal("elysium://cookies"); menuOpen = false }
@@ -844,8 +846,14 @@ final class CookieMessageHandler: NSObject, WKScriptMessageHandler {
         guard let raw = message.body as? String, let model else { return }
         let pair = raw.split(separator: ";", maxSplits: 1).first ?? ""
         let parts = pair.split(separator: "=", maxSplits: 1)
-        guard parts.count == 2, let host = URL(string: model.pageURL)?.host?.lowercased() else { return }
-        model.pqc.sealCookie(host: host, name: String(parts[0]).trimmingCharacters(in: .whitespaces), value: String(parts[1]))
+        guard parts.count == 2, let page = URL(string: model.pageURL), let host = page.host?.lowercased() else { return }
+        // Wave 2: script-set cookies of ordinary sites go to the ordinary cookie jar (with Domain/Path/Expires),
+        // so they are sent on later requests; only PQC-wrapped origins seal script cookies into the Tier-2 vault.
+        if WrapRuntime.isPqcWrappedOrigin(host) {
+            model.pqc.sealCookie(host: host, name: String(parts[0]).trimmingCharacters(in: .whitespaces), value: String(parts[1]))
+        } else {
+            OrdinaryCookieJar.storeScriptCookie(raw, pageURL: page)
+        }
         model.sweepCookies()
     }
 }
@@ -918,6 +926,11 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
         webView.navigationDelegate = self
         WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "elysium-shield", encodedContentRuleList: shield.ruleList()) { list, _ in
             if let list { self.webView.configuration.userContentController.add(list) }
+        }
+        startVpnMonitor()
+        NotificationCenter.default.addObserver(forName: .elysiumOpenExternalURL, object: nil, queue: .main) { [weak self] note in
+            guard let self, let raw = note.object as? String, !raw.isEmpty else { return }
+            self.navigate(raw)
         }
     }
 
@@ -1185,16 +1198,50 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
 
     /// Additive DNIS navigation: renders the distributed address locally (fail-closed when the
     /// optional DNIS daemon is off/offline) and shows the Internal High-Level ZK-TLS padlock.
+    private var vpnMonitor: NWPathMonitor?
+
+    func startVpnMonitor() {
+        if vpnMonitor != nil { return }
+        let mon = NWPathMonitor()
+        mon.pathUpdateHandler = { path in
+            let vpn = path.usesInterfaceType(.other)
+            var proxy = false
+            if let dict = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] {
+                proxy = ((dict["HTTPEnable"] as? Int) == 1) || ((dict["HTTPSEnable"] as? Int) == 1) || ((dict["ProxyAutoConfigEnable"] as? Int) == 1)
+            }
+            DnisOnboardingSession.shared.vpnActive = vpn
+            DnisOnboardingSession.shared.proxyActive = proxy
+        }
+        mon.start(queue: DispatchQueue.global(qos: .utility))
+        vpnMonitor = mon
+    }
+
     func openDnis(_ raw: String) {
         searchGeneration += 1
+        let gen = searchGeneration
         isSearching = false
         isSearchView = false
         omnibox = raw
         pageURL = raw
-        let rendered = DnisSiteRenderer.statusHtml(address: raw)
-        currentHost = DnisAddress.parse(raw)?.canonical ?? ""
+        guard let parsed = DnisAddress.parse(raw) else {
+            let rendered = DnisSiteRenderer.statusHtml(address: raw)
+            webView.loadHTMLString(page(rendered.title, rendered.body), baseURL: URL(string: "https://elysium.local/"))
+            return
+        }
+        currentHost = parsed.canonical
         refreshDnisLock(raw)
-        webView.loadHTMLString(page(rendered.title, rendered.body), baseURL: URL(string: "https://elysium.local/"))
+        webView.loadHTMLString(page("DNIS · \(parsed.canonical)", "<div class='card'><p class='muted'>Loading live from 127.0.0.1:17777…</p></div>"), baseURL: URL(string: "https://elysium.local/"))
+        DispatchQueue.global(qos: .userInitiated).async {
+            let load = DnisGateway.loadLive(parsed)
+            let checks = load.state == .failClosed ? DnisGateway.routerChecks(canonical: parsed.canonical) : nil
+            let rendered = DnisSiteRenderer.renderLiveHtml(load: load, checks: checks)
+            let baseUrl = URL(string: load.gatewayUrl) ?? URL(string: "https://elysium.local/")
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.searchGeneration == gen else { return }
+                let html = rendered.isRawDocument ? rendered.html : self.page(rendered.title, rendered.html)
+                self.webView.loadHTMLString(html, baseURL: rendered.isRawDocument ? baseUrl : URL(string: "https://elysium.local/"))
+            }
+        }
     }
 
     private func refreshDnisLock(_ raw: String) {
@@ -1212,10 +1259,48 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
     /// DNIS wizard: presents the iOS share sheet (Save to Files) for an exported key/script and copies the
     /// Wizard Complete Script to the clipboard. Only reachable after the T11 one-time token guard authorized
     /// the export / connect / copy action from the internal elysium://dnis page.
+    private func pollDaemonHealthAsync(_ target: String) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            for _ in 0..<8 {
+                let dnisOk = DnisOnboardingSession.shared.probeDnisHealth().ok
+                let ircOk = DnisOnboardingSession.shared.probeIrcHealth().ok
+                if (target == "irc" && ircOk) || (target != "irc" && dnisOk) {
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        if target == "irc", self.pageURL.hasPrefix("elysium://irc") {
+                            self.openInternal("elysium://irc")
+                        } else if self.pageURL.hasPrefix("elysium://dnis") {
+                            self.openInternal("elysium://dnis")
+                        }
+                    }
+                    return
+                }
+                Thread.sleep(forTimeInterval: 1.5)
+            }
+        }
+    }
+
     func handleDnisWizardNativeEffects() {
         let session = DnisOnboardingSession.shared
+        if session.pendingStartInAppDaemon {
+            session.pendingStartInAppDaemon = false
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = InAppDnisDaemon.shared.start()
+            }
+        }
         if let script = session.takePendingClipboardScript() {
             UIPasteboard.general.string = script
+        }
+        if let _ = session.takePendingOpenIshFallback() {
+            if let ishUrl = URL(string: "ish://"), UIApplication.shared.canOpenURL(ishUrl) {
+                UIApplication.shared.open(ishUrl)
+            }
+        }
+        if let targetUrl = session.takePendingOpenUrl() {
+            navigate(targetUrl)
+        }
+        if let pollTarget = session.takePendingPollTarget() {
+            pollDaemonHealthAsync(pollTarget)
         }
         if let file = session.takePendingExport() {
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elysiumx2-dnis-export", isDirectory: true)
@@ -1718,18 +1803,42 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
         if url.contains("elysium://pqc") || url.contains("elysium://security") {
             return page("PQC Security & Lock", renderPqcSecurity())
         }
-        if url.contains("elysium://dnis") {
-            // T11: state-changing DNIS actions require the one-time token from the internal page and a trusted initiator.
-            let dnisDecision = DnisActionGuard.applyIfAuthorized(url, source: dnisPendingSource)
+        if url.contains("elysium://irc") {
+            let src = dnisPendingSource
             dnisPendingSource = DnisActionGuard.Source(userInitiated: true)
-            let daemon = DnisDaemonController.shared
-            if dnisDecision?.allowed != false, daemon.enabled, daemon.reconnectState == "OFFLINE", daemon.localState != nil, !url.contains("offline=1"), !url.contains("daemon=off") {
-                daemon.resume(onlinePeerCount: 0)
+            let initial = page("DNIS IRC", DnisOnboardingSession.shared.renderIrcWizardHtml(status: DnisGateway.IrcStatus(service: nil, router: nil, health: DnisOnboardingSession.shared.ircHealth)))
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                _ = DnisActionGuard.applyIfAuthorized(url, source: src)
+                let st = DnisGateway.ircContainerStatus()
+                DnisOnboardingSession.shared.ircHealth = st.health
+                let body = DnisOnboardingSession.shared.renderIrcWizardHtml(status: st)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.handleDnisWizardNativeEffects()
+                    if self.pageURL.hasPrefix("elysium://irc") {
+                        self.webView.loadHTMLString(self.page("DNIS IRC", body), baseURL: URL(string: "https://elysium.local/"))
+                    }
+                }
             }
-            let dnisHtml = page("DNIS Distributed Network", DnisOnboardingSession.shared.renderHtml(currentAddress: nil))
-            // Wizard overhaul: exports / clipboard requested only by T11-authorized elysium://dnis actions.
-            DispatchQueue.main.async { [weak self] in self?.handleDnisWizardNativeEffects() }
-            return dnisHtml
+            return initial
+        }
+        if url.contains("elysium://dnis") {
+            let src = dnisPendingSource
+            dnisPendingSource = DnisActionGuard.Source(userInitiated: true)
+            let initial = page("DNIS Distributed Network", DnisOnboardingSession.shared.renderHtml(currentAddress: nil))
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                _ = DnisActionGuard.applyIfAuthorized(url, source: src)
+                DnisOnboardingSession.shared.refreshGatewayState()
+                let updated = DnisOnboardingSession.shared.renderHtml(currentAddress: nil)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.handleDnisWizardNativeEffects()
+                    if self.pageURL.hasPrefix("elysium://dnis") {
+                        self.webView.loadHTMLString(self.page("DNIS Distributed Network", updated), baseURL: URL(string: "https://elysium.local/"))
+                    }
+                }
+            }
+            return initial
         }
         if url.contains("elysium://cookies") {
             return page("Cookie Vault", """

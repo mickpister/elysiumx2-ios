@@ -396,6 +396,7 @@ export async function walkPrevCidChain(
   domain: string,
   fetchBytes: AnchorFetcher,
   counter: { fetches: number },
+  port = 443,
 ): Promise<boolean> {
   const activeKeys = keysFromCache(active);
   let newer = live;
@@ -413,10 +414,13 @@ export async function walkPrevCidChain(
     }
     seen.add(prev);
     let bytes: Uint8Array | null = null;
-    for (const gateway of IPFS_GATEWAYS) {
+    // T5 parity (Swift IpfsLock / macOS): accept a reply only when it matches the requested older CID (a
+    // gateway or the origin well-known path may answer with the CURRENT anchor); otherwise try the next source.
+    const originHost = port !== 443 ? `${domain}:${port}` : domain;
+    for (const url of [...IPFS_GATEWAYS.map((prefix) => `${prefix}${prev}`), `https://${originHost}${ANCHOR_WELL_KNOWN}`]) {
       counter.fetches += 1;
-      const got = await fetchBytes(gateway + prev);
-      if (got && got.length) {
+      const got = await fetchBytes(url);
+      if (got && got.length && cidMatchesContent(prev, got)) {
         bytes = got;
         break;
       }
@@ -596,14 +600,14 @@ export async function verifyIpfsLock(input: {
         if (!liveSigOk) return empty("failed", "parent signature rejected");
         // Opportunistic bounded prev_cid walk (evidence only; unreachable intermediates do not block the same parent).
         if (liveHop.prevCid !== active.cid) {
-          await walkPrevCidChain(liveHop, active, input.live.domain, fetchBytes, counter);
+          await walkPrevCidChain(liveHop, active, input.live.domain, fetchBytes, counter, input.live.port);
         }
       } else {
         // Parent key changed: require the bounded prev_cid walk to reach active.cid with the rotation signed by the cached parent.
         const direct =
           payload.prev_cid === active.cid && verifyCertbotHybrid(message, envelope, activeKeys);
         const chained =
-          direct || (liveHop != null && (await walkPrevCidChain(liveHop, active, input.live.domain, fetchBytes, counter)));
+          direct || (liveHop != null && (await walkPrevCidChain(liveHop, active, input.live.domain, fetchBytes, counter, input.live.port)));
         if (!chained) return empty("failed", ROGUE_REINSTALL);
         rotationAuthorized = true;
       }
