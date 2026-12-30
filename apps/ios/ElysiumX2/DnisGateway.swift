@@ -98,7 +98,8 @@ final class DnisGateway {
     private static var targetStatus: [String: TargetStatus] = [:]
 
     static func targetKey(service: String, canonical: String) -> String {
-        "\(service):\(canonical.lowercased())"
+        let normalized = DnisAddress.normalizeDistributedId(canonical) ?? canonical
+        return "\(service):\(normalized)"
     }
 
     static func statusFor(service: String, canonical: String) -> TargetStatus? {
@@ -164,14 +165,20 @@ final class DnisGateway {
     }
 
     static func serviceFor(_ parsed: DnisParsedAddress) -> String {
-        parsed.scheme == "elysium-irc" ? "irc" : "site"
+        if parsed.scheme == "elysium-irc" || parsed.plane == "irc" { return "irc" }
+        if parsed.scheme == "gopher" || parsed.plane == "gopher" { return "gopher" }
+        return "site"
     }
 
     static func gatewayUrlFor(_ parsed: DnisParsedAddress) -> String {
-        let isIrc = parsed.scheme == "elysium-irc"
+        let svc = serviceFor(parsed)
         let rawPath = parsed.pathAndRest.isEmpty ? "/" : parsed.pathAndRest
         let path = rawPath.hasPrefix("/") ? rawPath : "/" + rawPath
-        return routerBase() + (isIrc ? "/dnis-irc/" : "/dnis/") + enc(parsed.canonical) + path
+        let prefix: String
+        if svc == "irc" { prefix = "/dnis-irc/" }
+        else if svc == "gopher" { prefix = "/dnis-gopher/" }
+        else { prefix = "/dnis/" }
+        return routerBase() + prefix + enc(parsed.canonical) + path
     }
 
     static func loadLive(_ parsed: DnisParsedAddress) -> LiveLoad {
@@ -181,15 +188,18 @@ final class DnisGateway {
         let state: TargetState
         let reason: String
         if let r = resp {
+            let verifiedHeader = r.header("x-elysium-dnis-verified")?.lowercased() == "true"
             if (200...299).contains(r.status) {
-                state = r.viewOnly ? .viewOnly : .live
-                reason = "Loaded live from the local DNIS router."
-            } else if (300...399).contains(r.status) {
-                state = .live
-                reason = "Redirect from the DNIS gateway."
-            } else if r.header("x-elysium-dnis-verified")?.lowercased() == "true" {
-                state = .live
-                reason = "HTTP \(r.status)"
+                if verifiedHeader {
+                    state = r.viewOnly ? .viewOnly : .live
+                    reason = "Loaded live from the local DNIS router (cryptographically verified)."
+                } else {
+                    state = .failClosed
+                    reason = "DNIS gateway response for \(parsed.canonical) lacked cryptographic verification header; fail-closed for this node only."
+                }
+            } else if r.status == 403 {
+                state = .failClosed
+                reason = "Private container — owner only (blocked for \(parsed.canonical) only)."
             } else {
                 state = .failClosed
                 reason = "DNIS gateway returned HTTP \(r.status) for this node address; fail-closed for this node address only."
@@ -202,7 +212,7 @@ final class DnisGateway {
         return LiveLoad(parsed: parsed, gatewayUrl: url, response: resp, state: state, reason: reason)
     }
 
-    private static func jsonDict(_ resp: GatewayResponse?) -> [String: Any]? {
+    static func jsonDict(_ resp: GatewayResponse?) -> [String: Any]? {
         guard let resp, let obj = try? JSONSerialization.jsonObject(with: resp.body) as? [String: Any] else { return nil }
         return obj
     }
@@ -213,7 +223,7 @@ final class DnisGateway {
             return HealthResult(ok: false, status: nil, service: "dnis-container", payload: nil, error: "Connection refused or timed out on 127.0.0.1:\(routerPort)", checkedAtMs: now)
         }
         let j = jsonDict(resp)
-        let ok = resp.status == 200 && ((j?["ok"] as? Bool) ?? true)
+        let ok = resp.status == 200 && (j?["ok"] as? Bool) == true
         let err = ok ? nil : ((j?["error"] as? String) ?? "HTTP \(resp.status)")
         let svc = (j?["service"] as? String) ?? "dnis-container"
         return HealthResult(ok: ok, status: resp.status, service: svc, payload: j, error: err, checkedAtMs: now)
@@ -225,7 +235,7 @@ final class DnisGateway {
             return HealthResult(ok: false, status: nil, service: "dnis-irc", payload: nil, error: "Connection refused or timed out on 127.0.0.1:\(ircPort)", checkedAtMs: now)
         }
         let j = jsonDict(resp)
-        let ok = resp.status == 200 && ((j?["ok"] as? Bool) ?? true)
+        let ok = resp.status == 200 && (j?["ok"] as? Bool) == true
         let err = ok ? nil : ((j?["error"] as? String) ?? "HTTP \(resp.status)")
         let svc = (j?["service"] as? String) ?? "dnis-irc"
         return HealthResult(ok: ok, status: resp.status, service: svc, payload: j, error: err, checkedAtMs: now)
@@ -331,5 +341,132 @@ enum IrcWizard {
             filename: "elysiumx2-irc-\(l)-install.sh",
             content: buildIshScript(label: l, port: port)
         )
+    }
+
+}
+
+extension DnisGateway {
+    // MARK: - CONTRACT-v2 §4 /api/verify-node, §5 /api/gopher-search, §6 /api/private-view
+
+    struct VerifyStep {
+        let key: String
+        let passed: Bool
+        let status: String // "pass" | "fail" | "blocked" | "unverified"
+        let summary: String
+        let evidence: [String: Any]
+    }
+
+    struct NodeVerification {
+        let ok: Bool
+        let inputAddress: String
+        let canonicalAddress: String
+        let displayAddress: String
+        let verified: Bool
+        let padlock: String // "green" | "amber" | "red"
+        let status: String  // "verified" | "not-verified" | "blocked"
+        let containerRole: String?
+        let containerMode: String?
+        let visibility: String?
+        let failClosedScope: String
+        let targetScope: String
+        let evaluatedAt: Int64
+        let steps: [String: VerifyStep]
+        let orderedSteps: [VerifyStep]
+        let rawPayload: [String: Any]
+
+        var endUserStatusLabel: String {
+            switch status {
+            case "verified": return "Verified"
+            case "blocked": return "Blocked for this node only"
+            default: return "Not verified"
+            }
+        }
+    }
+
+    static let verifyStepOrder = [
+        "normalization", "networkId", "identityBinding", "mlDsa",
+        "zkLiveness", "role", "lease", "garlicPath", "padlock", "failClosedScope"
+    ]
+
+    static func verifyNode(address: String) -> NodeVerification? {
+        let q = address.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? address
+        guard let resp = request("GET", routerBase() + "/api/verify-node?address=\(q)"),
+              resp.status == 200,
+              let j = jsonDict(resp),
+              (j["ok"] as? Bool) == true else { return nil }
+        var stepMap: [String: VerifyStep] = [:]
+        var ordered: [VerifyStep] = []
+        if let stepsDict = j["steps"] as? [String: Any] {
+            for key in verifyStepOrder {
+                if let s = stepsDict[key] as? [String: Any] {
+                    let step = VerifyStep(
+                        key: key,
+                        passed: (s["passed"] as? Bool) == true,
+                        status: (s["status"] as? String) ?? "unverified",
+                        summary: (s["summary"] as? String) ?? "",
+                        evidence: (s["evidence"] as? [String: Any]) ?? [:]
+                    )
+                    stepMap[key] = step
+                    ordered.append(step)
+                }
+            }
+        }
+        let canonOut = (j["canonicalAddress"] as? String) ?? ""
+        let scopeOut = (j["failClosedScope"] as? String) ?? ""
+        let srvVerified = (j["verified"] as? Bool) == true
+        let srvPadlock = (j["padlock"] as? String) ?? "amber"
+        let reqResolved = DnisAddress.resolve(address)
+        let all10Passed = ordered.count == verifyStepOrder.count && ordered.allSatisfy { $0.passed }
+        let targetMatches = (reqResolved.kind != .node) || (canonOut == reqResolved.canonicalAddress)
+        let clientGreen = srvVerified && srvPadlock == "green" && all10Passed && scopeOut == "target-only" && targetMatches
+        let effPadlock = clientGreen ? "green" : (srvPadlock == "red" ? "red" : "amber")
+        let effStatus = clientGreen ? "verified" : (effPadlock == "red" ? "blocked" : "not-verified")
+        return NodeVerification(
+            ok: true,
+            inputAddress: (j["inputAddress"] as? String) ?? address,
+            canonicalAddress: canonOut,
+            displayAddress: (j["displayAddress"] as? String) ?? address,
+            verified: clientGreen,
+            padlock: effPadlock,
+            status: effStatus,
+            containerRole: j["containerRole"] as? String,
+            containerMode: j["containerMode"] as? String,
+            visibility: j["visibility"] as? String,
+            failClosedScope: scopeOut.isEmpty ? "target-only" : scopeOut,
+            targetScope: (j["targetScope"] as? String) ?? "",
+            evaluatedAt: DnisJson.int64(j["evaluatedAt"]) ?? Int64(Date().timeIntervalSince1970 * 1000),
+            steps: stepMap,
+            orderedSteps: ordered,
+            rawPayload: j
+        )
+    }
+
+    static func gopherSearch(query: String, maxPeers: Int = 8, timeoutMs: Int = 4000) -> [String: Any]? {
+        let q = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+        guard let resp = request("GET", routerBase() + "/api/gopher-search?q=\(q)&maxPeers=\(maxPeers)&timeoutMs=\(timeoutMs)"),
+              resp.status == 200,
+              let j = jsonDict(resp),
+              (j["ok"] as? Bool) == true else { return nil }
+        return j
+    }
+
+    static func privateViewChallenge(address: String) -> [String: Any]? {
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: ["address": address]),
+              let bodyStr = String(data: bodyData, encoding: .utf8),
+              let resp = request("POST", routerBase() + "/api/private-view/challenge", body: bodyStr),
+              resp.status == 200,
+              let j = jsonDict(resp),
+              (j["ok"] as? Bool) == true else { return nil }
+        return j
+    }
+
+    static func privateViewSession(payload: [String: Any]) -> [String: Any]? {
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload),
+              let bodyStr = String(data: bodyData, encoding: .utf8),
+              let resp = request("POST", routerBase() + "/api/private-view/session", body: bodyStr),
+              resp.status == 200,
+              let j = jsonDict(resp),
+              (j["ok"] as? Bool) == true else { return nil }
+        return j
     }
 }

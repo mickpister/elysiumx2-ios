@@ -145,13 +145,80 @@ struct DnisParsedAddress: Equatable {
     let canonical: String
     let label: String
     let nodeIdB58: String
-    /// https | gopher | elysium-irc | dnis
     let scheme: String
+    let explicitScheme: String?
+    let displayAddress: String
+    let plane: String
+    let port: Int?
+    let path: String
+    let query: String
+    let fragment: String
     let pathAndRest: String
+
+    init(
+        raw: String,
+        canonical: String,
+        label: String,
+        nodeIdB58: String,
+        scheme: String,
+        pathAndRest: String = "",
+        explicitScheme: String? = nil,
+        displayAddress: String? = nil,
+        plane: String? = nil,
+        port: Int? = nil,
+        path: String = "/",
+        query: String = "",
+        fragment: String = ""
+    ) {
+        self.raw = raw
+        self.canonical = canonical
+        self.label = label
+        self.nodeIdB58 = nodeIdB58
+        self.scheme = scheme
+        self.explicitScheme = explicitScheme
+        self.displayAddress = displayAddress ?? ((scheme == "elysium-irc" ? "elysium-irc://" : "elysium://") + canonical + ".elysium")
+        self.plane = plane ?? (scheme == "elysium-irc" ? "irc" : (scheme == "gopher" ? "gopher" : "auto"))
+        self.port = port
+        self.path = path
+        self.query = query
+        self.fragment = fragment
+        self.pathAndRest = pathAndRest
+    }
+
+    var fullDisplayUrl: String {
+        let portStr = port.map { ":\($0)" } ?? ""
+        let suffix = (path == "/" && query.isEmpty && fragment.isEmpty) ? "" : (path + query + fragment)
+        return displayAddress + portStr + suffix
+    }
+}
+
+enum DnisAddressKind: String, Equatable {
+    case node = "node"
+    case internalPage = "internal-page"
+    case blocked = "blocked"
+    case passthrough = "passthrough"
+}
+
+struct DnisAddressResolution: Equatable {
+    let kind: DnisAddressKind
+    let scheme: String?
+    let label: String?
+    let nodeId: String?
+    let canonicalAddress: String?
+    let displayAddress: String?
+    let plane: String?
+    let port: Int?
+    let path: String
+    let query: String
+    let fragment: String
+    let page: String?
+    let reason: String?
+    let parsed: DnisParsedAddress?
 }
 
 enum DnisAddress {
-    static let schemes = ["https", "gopher", "elysium-irc", "dnis"]
+    static let schemes = ["elysium-irc", "elysium", "dnis", "https", "gopher"]
+    static let explicitNodeSchemes = Set(["elysium", "dnis", "elysium-irc"])
 
     static func isValidLabel(_ label: String) -> Bool {
         let c = Array(label.utf8)
@@ -174,52 +241,199 @@ enum DnisAddress {
         return true
     }
 
-    /// Canonical distributed address <label>.<14-char-base58>. Label is lowercased; Base58 keeps case.
+    /// Canonical distributed address <label>.<14-char-base58>.
+    /// Lowercases label and strips optional trailing dot and .elysium suffix; NEVER lowercases Base58 nodeId.
     static func normalizeDistributedId(_ distributedId: String) -> String? {
-        let raw = distributedId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let dot = raw.firstIndex(of: ".") else { return nil }
-        if dot == raw.startIndex || raw.index(after: dot) == raw.endIndex { return nil }
-        let label = String(raw[..<dot]).lowercased()
-        let node = String(raw[raw.index(after: dot)...])
+        var raw = distributedId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.hasSuffix(".") { raw.removeLast() }
+        if raw.lowercased().hasSuffix(".elysium") {
+            raw = String(raw.dropLast(".elysium".count))
+        }
+        let parts = raw.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let label = String(parts[0]).lowercased()
+        let node = String(parts[1])
         guard isValidLabel(label), isBase58_14(node) else { return nil }
         return "\(label).\(node)"
     }
 
-    static func parse(_ input: String) -> DnisParsedAddress? {
+    /// Canonical CONTRACT-v2 §3.1 address resolver (identical across all 7 repos, 48 vectors).
+    static func resolve(_ input: String) -> DnisAddressResolution {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let lower = trimmed.lowercased()
-        var scheme = "dnis"
-        var rest = trimmed
-        var explicitScheme = false
-        for s in schemes where lower.hasPrefix("\(s)://") {
-            scheme = s
-            rest = String(trimmed.dropFirst(s.count + 3))
-            explicitScheme = true
-            break
+        guard !trimmed.isEmpty else {
+            return DnisAddressResolution(kind: .passthrough, scheme: nil, label: nil, nodeId: nil, canonicalAddress: nil, displayAddress: nil, plane: nil, port: nil, path: "", query: "", fragment: "", page: nil, reason: nil, parsed: nil)
         }
-        if !explicitScheme && lower.contains("://") { return nil }
+        let lower = trimmed.lowercased()
+        var detectedScheme: String? = nil
+        var rest = trimmed
+
+        for s in schemes {
+            if lower.hasPrefix("\(s)://") {
+                detectedScheme = s
+                rest = String(trimmed.dropFirst(s.count + 3))
+                break
+            }
+        }
+        if detectedScheme == nil {
+            // Support elysium:<host>... without // (also dnis:<host>, elysium-irc:<host>)
+            for s in ["elysium-irc", "elysium", "dnis"] {
+                if lower.hasPrefix("\(s):") && !lower.hasPrefix("\(s)://") {
+                    detectedScheme = s
+                    rest = String(trimmed.dropFirst(s.count + 1))
+                    break
+                }
+            }
+        }
+        let isExplicitNodeScheme = detectedScheme.map { explicitNodeSchemes.contains($0) } ?? false
+
+        if detectedScheme == nil && lower.contains("://") {
+            return DnisAddressResolution(kind: .passthrough, scheme: nil, label: nil, nodeId: nil, canonicalAddress: nil, displayAddress: nil, plane: nil, port: nil, path: "", query: "", fragment: "", page: nil, reason: nil, parsed: nil)
+        }
+
+        // Reject whitespace in bare input -> passthrough (search query)
+        if detectedScheme == nil && trimmed.contains(where: { $0.isWhitespace }) {
+            return DnisAddressResolution(kind: .passthrough, scheme: nil, label: nil, nodeId: nil, canonicalAddress: nil, displayAddress: nil, plane: nil, port: nil, path: "", query: "", fragment: "", page: nil, reason: nil, parsed: nil)
+        }
+
+        // Split host[:port] from /path?query#fragment
         var hostPart = rest
-        var pathAndRest = ""
+        var tail = ""
         if let idx = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) {
             hostPart = String(rest[..<idx])
-            pathAndRest = String(rest[idx...])
+            tail = String(rest[idx...])
         }
-        if let colon = hostPart.firstIndex(of: ":") {
-            let port = String(hostPart[hostPart.index(after: colon)...])
-            guard !port.isEmpty, port.allSatisfy({ $0.isNumber }) else { return nil }
-            hostPart = String(hostPart[..<colon])
+
+        // Parse fragment, query, path from tail
+        var fragment = ""
+        var beforeFrag = tail
+        if let hashIdx = tail.firstIndex(of: "#") {
+            fragment = String(tail[hashIdx...])
+            beforeFrag = String(tail[..<hashIdx])
         }
-        guard let canonical = normalizeDistributedId(hostPart) else { return nil }
-        let dot = canonical.firstIndex(of: ".")!
-        return DnisParsedAddress(
-            raw: input,
-            canonical: canonical,
-            label: String(canonical[..<dot]),
-            nodeIdB58: String(canonical[canonical.index(after: dot)...]),
-            scheme: scheme,
-            pathAndRest: pathAndRest
-        )
+        var query = ""
+        var pathPart = beforeFrag
+        if let qIdx = beforeFrag.firstIndex(of: "?") {
+            query = String(beforeFrag[qIdx...])
+            pathPart = String(beforeFrag[..<qIdx])
+        }
+        let normPath = pathPart.isEmpty ? "/" : pathPart
+        let pathAndRest = (pathPart.isEmpty && query.isEmpty && fragment.isEmpty) ? "" : (normPath + query + fragment)
+
+        // Extract optional :port
+        var portVal: Int? = nil
+        if let colon = hostPart.lastIndex(of: ":") {
+            let pStr = String(hostPart[hostPart.index(after: colon)...])
+            if let pNum = Int(pStr), pNum >= 1 && pNum <= 65535 && pStr.allSatisfy({ $0.isNumber }) {
+                portVal = pNum
+                hostPart = String(hostPart[..<colon])
+            } else {
+                if isExplicitNodeScheme {
+                    return DnisAddressResolution(kind: .blocked, scheme: detectedScheme, label: nil, nodeId: nil, canonicalAddress: nil, displayAddress: nil, plane: nil, port: nil, path: "", query: "", fragment: "", page: nil, reason: "invalid-host", parsed: nil)
+                }
+                return DnisAddressResolution(kind: .passthrough, scheme: nil, label: nil, nodeId: nil, canonicalAddress: nil, displayAddress: nil, plane: nil, port: nil, path: "", query: "", fragment: "", page: nil, reason: nil, parsed: nil)
+            }
+        }
+
+        if hostPart.isEmpty {
+            if isExplicitNodeScheme {
+                return DnisAddressResolution(kind: .blocked, scheme: detectedScheme, label: nil, nodeId: nil, canonicalAddress: nil, displayAddress: nil, plane: nil, port: nil, path: "", query: "", fragment: "", page: nil, reason: "empty-host", parsed: nil)
+            }
+            return DnisAddressResolution(kind: .passthrough, scheme: nil, label: nil, nodeId: nil, canonicalAddress: nil, displayAddress: nil, plane: nil, port: nil, path: "", query: "", fragment: "", page: nil, reason: nil, parsed: nil)
+        }
+
+        // Single-label (dotless) host under explicit elysium:// or elysium: -> internal-page
+        if detectedScheme == "elysium" && !hostPart.contains(".") {
+            let page = hostPart.lowercased()
+            if isValidLabel(page) {
+                return DnisAddressResolution(kind: .internalPage, scheme: "elysium", label: nil, nodeId: nil, canonicalAddress: nil, displayAddress: nil, plane: nil, port: portVal, path: normPath, query: query, fragment: fragment, page: page, reason: nil, parsed: nil)
+            }
+            return DnisAddressResolution(kind: .blocked, scheme: detectedScheme, label: nil, nodeId: nil, canonicalAddress: nil, displayAddress: nil, plane: nil, port: nil, path: "", query: "", fragment: "", page: nil, reason: "invalid-label", parsed: nil)
+        }
+
+        // Attempt canonical label.nodeId[.elysium][.] normalization
+        if let canonical = normalizeDistributedId(hostPart) {
+            let dot = canonical.firstIndex(of: ".")!
+            let label = String(canonical[..<dot])
+            let nodeId = String(canonical[canonical.index(after: dot)...])
+            let effectiveScheme = detectedScheme ?? "elysium"
+            let plane: String
+            if detectedScheme == "elysium-irc" { plane = "irc" }
+            else if detectedScheme == "gopher" { plane = "gopher" }
+            else { plane = "auto" }
+            let display = (detectedScheme == "elysium-irc" ? "elysium-irc://" : "elysium://") + canonical + ".elysium"
+            let parsed = DnisParsedAddress(
+                raw: input,
+                canonical: canonical,
+                label: label,
+                nodeIdB58: nodeId,
+                scheme: effectiveScheme,
+                pathAndRest: pathAndRest,
+                explicitScheme: detectedScheme,
+                displayAddress: display,
+                plane: plane,
+                port: portVal,
+                path: normPath,
+                query: query,
+                fragment: fragment
+            )
+            return DnisAddressResolution(
+                kind: .node,
+                scheme: detectedScheme,
+                label: label,
+                nodeId: nodeId,
+                canonicalAddress: canonical,
+                displayAddress: display,
+                plane: plane,
+                port: portVal,
+                path: normPath,
+                query: query,
+                fragment: fragment,
+                page: nil,
+                reason: nil,
+                parsed: parsed
+            )
+        }
+
+        if isExplicitNodeScheme {
+            let reasonCode = classifyBlockedReason(hostPart)
+            return DnisAddressResolution(kind: .blocked, scheme: detectedScheme, label: nil, nodeId: nil, canonicalAddress: nil, displayAddress: nil, plane: nil, port: nil, path: "", query: "", fragment: "", page: nil, reason: reasonCode, parsed: nil)
+        }
+
+        return DnisAddressResolution(kind: .passthrough, scheme: nil, label: nil, nodeId: nil, canonicalAddress: nil, displayAddress: nil, plane: nil, port: nil, path: "", query: "", fragment: "", page: nil, reason: nil, parsed: nil)
+    }
+
+    private static let clearnetTlds: Set<String> = [
+        "com", "org", "net", "io", "gov", "edu", "co", "uk", "de", "fr", "jp", "cn",
+        "br", "au", "ca", "us", "info", "biz", "me", "ai", "app", "dev", "xyz", "local"
+    ]
+
+    private static func classifyBlockedReason(_ hostPart: String) -> String {
+        var raw = hostPart.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty { return "empty-host" }
+        if raw.hasSuffix(".") { raw.removeLast() }
+        let parts = raw.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        if parts.count == 3 {
+            if parts[2].lowercased() != "elysium" { return "invalid-tld" }
+            let lbl = parts[0].lowercased()
+            let nid = parts[1]
+            if !isValidLabel(lbl) { return "invalid-label" }
+            if nid.count != 14 { return "invalid-node-id-length" }
+            if !isBase58_14(nid) { return "invalid-base58-char" }
+            return "invalid-host"
+        }
+        if parts.count != 2 { return "invalid-host" }
+        let lbl = parts[0].lowercased()
+        let nid = parts[1]
+        if clearnetTlds.contains(nid.lowercased()) { return "invalid-host" }
+        if !isValidLabel(lbl) { return "invalid-label" }
+        if nid.count != 14 { return "invalid-node-id-length" }
+        if !isBase58_14(nid) { return "invalid-base58-char" }
+        return "invalid-host"
+    }
+
+    static func parse(_ input: String) -> DnisParsedAddress? {
+        let res = resolve(input)
+        return res.kind == .node ? res.parsed : nil
     }
 }
 
@@ -593,6 +807,12 @@ enum DnisEd25519 {
     static func verify(publicKey: [UInt8], message: [UInt8], signature: [UInt8]) -> Bool {
         Ed25519.verify(publicKey: Data(publicKey), message: Data(message), signature: Data(signature))
     }
+
+    static func verify(publicKeyPem: String, message: [UInt8], signatureBase64: String) -> Bool {
+        guard let der = DnisPem.der(publicKeyPem), der.count >= 32,
+              let sigData = Data(base64Encoded: signatureBase64), sigData.count == 64 else { return false }
+        return verify(publicKey: Array(der.suffix(32)), message: message, signature: [UInt8](sigData))
+    }
 }
 
 enum DnisHybrid {
@@ -938,6 +1158,82 @@ enum DnisEcdsaP384 {
         guard let sig = Data(base64Encoded: signatureBase64) else { return false }
         return verify(publicKeyPem: publicKeyPem, message: message, signatureDer: [UInt8](sig))
     }
+
+    private static func affineXY(_ pt: Jac) -> (x: [UInt8], y: [UInt8])? {
+        if pt.inf || isZeroP(pt.z) { return nil }
+        let zinv = invP(pt.z)
+        let zinv2 = sqrP(zinv)
+        let zinv3 = mulP(zinv2, zinv)
+        let xLimbs = fromMontP(mulP(pt.x, zinv2))
+        let yLimbs = fromMontP(mulP(pt.y, zinv3))
+        func toBe48(_ l: [UInt64]) -> [UInt8] {
+            var out = [UInt8](repeating: 0, count: 48)
+            for i in 0..<6 {
+                let w = l[5 - i]
+                for j in 0..<8 {
+                    out[i * 8 + j] = UInt8((w >> UInt64((7 - j) * 8)) & 0xff)
+                }
+            }
+            return out
+        }
+        return (toBe48(xLimbs), toBe48(yLimbs))
+    }
+
+    private static func bigEndianBytes(_ v: BigUInt) -> [UInt8] {
+        var le: [UInt8] = []
+        for limb in v.limbs {
+            le += [UInt8(limb & 0xff), UInt8((limb >> 8) & 0xff), UInt8((limb >> 16) & 0xff), UInt8((limb >> 24) & 0xff)]
+        }
+        var be = Array(le.reversed())
+        while be.count > 1 && be[0] == 0 { be.removeFirst() }
+        return be.isEmpty ? [0] : be
+    }
+
+    private static func encodeDerInt(_ v: BigUInt) -> [UInt8] {
+        var bytes = bigEndianBytes(v)
+        while bytes.count > 1 && bytes[0] == 0 { bytes.removeFirst() }
+        if bytes.isEmpty { bytes = [0] }
+        if bytes[0] & 0x80 != 0 { bytes.insert(0, at: 0) }
+        return [0x02, UInt8(bytes.count)] + bytes
+    }
+
+    static func generateKeyPair(seed: [UInt8]? = nil) -> (privateScalar: BigUInt, publicKeyPem: String) {
+        let s = seed ?? DnisPrimitives.randomBytes(48)
+        let dRaw = BigUInt(bytes: s).mod(n - BigUInt(1)) + BigUInt(1)
+        let gxM = toMontP(limbsOf(gx)), gyM = toMontP(limbsOf(gy))
+        let pubPt = scalarMul(limbsOf(dRaw), gxM, gyM)
+        let xy = affineXY(pubPt) ?? ([UInt8](repeating: 0, count: 48), [UInt8](repeating: 0, count: 48))
+        let der = spkiPrefix + [0x04] + xy.x + xy.y
+        let b64 = Data(der).base64EncodedString()
+        let pem = "-----BEGIN PUBLIC KEY-----\n\(b64)\n-----END PUBLIC KEY-----\n"
+        return (dRaw, pem)
+    }
+
+    static func sign(privateScalar d: BigUInt, message: [UInt8]) -> String {
+        let e = BigUInt(bytes: [UInt8](Sha512.sha384(Data(message)))).mod(n)
+        let gxM = toMontP(limbsOf(gx)), gyM = toMontP(limbsOf(gy))
+        for attempt in 0..<16 {
+            let kMat = Keccak.sha3_512(bigEndianBytes(d) + message + [UInt8(attempt)] + DnisPrimitives.randomBytes(16))
+            let k = BigUInt(bytes: Array(kMat.prefix(48))).mod(n - BigUInt(1)) + BigUInt(1)
+            guard let xy = affineXY(scalarMul(limbsOf(k), gxM, gyM)) else { continue }
+            let r = BigUInt(bytes: xy.x).mod(n)
+            if r.isZero { continue }
+            let kInv = powModN(k, n - BigUInt(2))
+            let s = (kInv * ((e + (r * d).mod(n)).mod(n))).mod(n)
+            if s.isZero { continue }
+            let body = encodeDerInt(r) + encodeDerInt(s)
+            var der: [UInt8] = [0x30]
+            if body.count < 128 {
+                der.append(UInt8(body.count))
+            } else {
+                der.append(0x81)
+                der.append(UInt8(body.count))
+            }
+            der.append(contentsOf: body)
+            return Data(der).base64EncodedString()
+        }
+        return ""
+    }
 }
 
 // MARK: - scrypt (RFC 7914) — memory-hard KDF used by the BusyBox PoW ceremony
@@ -1168,6 +1464,20 @@ enum DnisJson {
 }
 
 enum DnisIdentity {
+    /// CONTRACT-v2 §3.1 unified IRC host-ID derivation (identical on Android, iOS, elysiumx2-dnis-irc):
+    /// base58Encode(SHA3-256("elysium-irc-address-v1:" || pubkeyBytes || ":" || lowercaseLabel)).prefix(14)
+    static func deriveIrcHostId(pubkeyBytes: [UInt8], label: String) -> String {
+        var preimage: [UInt8] = Array("elysium-irc-address-v1:".utf8)
+        preimage.append(contentsOf: pubkeyBytes)
+        preimage.append(contentsOf: Array(":\(label.lowercased())".utf8))
+        return String(DnisBase58.encode(DnisPrimitives.sha3_256(preimage)).prefix(14))
+    }
+
+    static func deriveIrcHostAddress(pubkeyBytes: [UInt8], label: String) -> String {
+        let cleanLabel = label.lowercased()
+        return "\(cleanLabel).\(deriveIrcHostId(pubkeyBytes: pubkeyBytes, label: cleanLabel))"
+    }
+
     static func createBrowserHandshake(swarm: DnisSwarmConfig = .publicSwarm, ttlDays: Int = 365, suiteId: String = DnisPch.defaultSuiteId, nowMs: Int64 = DnisPrimitives.nowMs()) -> DnisBrowserHandshakeBundle {
         let keyPair = DnisHybrid.generateKeyPair(suiteId: suiteId)
         let recoverySeed = DnisPrimitives.randomBytes(48)
@@ -1380,6 +1690,14 @@ struct DnisZkAcceptanceProof {
         fiatShamirChallengeHex = ch; zkWitnessResponseHex = resp
         settledAt = DnisJson.int64(json["settledAt"]) ?? 0
     }
+
+    init(version: Int = 1, epochNumber: Int, epochRootHex: String, distributedId: String, icFingerprintHex: String, blindedOwnerHandleHex: String, leafHashHex: String, merklePath: [DnisMerkleStep], fiatShamirChallengeHex: String, zkWitnessResponseHex: String, settledAt: Int64) {
+        self.version = version; self.epochNumber = epochNumber; self.epochRootHex = epochRootHex
+        self.distributedId = distributedId; self.icFingerprintHex = icFingerprintHex
+        self.blindedOwnerHandleHex = blindedOwnerHandleHex; self.leafHashHex = leafHashHex
+        self.merklePath = merklePath; self.fiatShamirChallengeHex = fiatShamirChallengeHex
+        self.zkWitnessResponseHex = zkWitnessResponseHex; self.settledAt = settledAt
+    }
 }
 
 /// Settled epoch header. Optional locally cached rollup state; carries the recursive
@@ -1491,6 +1809,11 @@ struct DnisZkTlsCertificate {
     var ecdsaP384SignatureBase64: String
     var hybridBindingSignature: DnisHybridSignature
     var certFingerprintHex: String
+    // CONTRACT-v2 §4.3 optional role-bound certificate fields
+    var roleRecordDigestHex: String?
+    var containerRole: String?
+    var containerMode: String?
+    var visibility: String?
 
     init?(json: [String: Any]) {
         guard let serial = json["certSerialHex"] as? String, let id = json["distributedId"] as? String,
@@ -1507,6 +1830,21 @@ struct DnisZkTlsCertificate {
         pchGlobalHex = g; pchNameHex = n; dualBindHex = d; notBefore = nb; notAfter = na
         ecdsaP384PublicKeyPem = ec; hybridPublicKeyPem = hp; hybridPqcPublicKeyHex = hq
         zkAcceptanceProof = proof; ecdsaP384SignatureBase64 = sig; hybridBindingSignature = bind; certFingerprintHex = fp
+        roleRecordDigestHex = json["roleRecordDigestHex"] as? String
+        containerRole = json["containerRole"] as? String
+        containerMode = json["containerMode"] as? String
+        visibility = json["visibility"] as? String
+    }
+
+    init(version: Int = 1, certSerialHex: String, distributedId: String, icFingerprintHex: String, swarmName: String, pchGlobalHex: String, pchNameHex: String, dualBindHex: String, notBefore: Int64, notAfter: Int64, ecdsaP384PublicKeyPem: String, hybridPublicKeyPem: String, hybridPqcPublicKeyHex: String, zkAcceptanceProof: DnisZkAcceptanceProof, ecdsaP384SignatureBase64: String, hybridBindingSignature: DnisHybridSignature, certFingerprintHex: String, roleRecordDigestHex: String? = nil, containerRole: String? = nil, containerMode: String? = nil, visibility: String? = nil) {
+        self.version = version; self.certSerialHex = certSerialHex; self.distributedId = distributedId
+        self.icFingerprintHex = icFingerprintHex; self.swarmName = swarmName; self.pchGlobalHex = pchGlobalHex
+        self.pchNameHex = pchNameHex; self.dualBindHex = dualBindHex; self.notBefore = notBefore; self.notAfter = notAfter
+        self.ecdsaP384PublicKeyPem = ecdsaP384PublicKeyPem; self.hybridPublicKeyPem = hybridPublicKeyPem
+        self.hybridPqcPublicKeyHex = hybridPqcPublicKeyHex; self.zkAcceptanceProof = zkAcceptanceProof
+        self.ecdsaP384SignatureBase64 = ecdsaP384SignatureBase64; self.hybridBindingSignature = hybridBindingSignature
+        self.certFingerprintHex = certFingerprintHex; self.roleRecordDigestHex = roleRecordDigestHex
+        self.containerRole = containerRole; self.containerMode = containerMode; self.visibility = visibility
     }
 
     static func parse(jsonText: String) -> DnisZkTlsCertificate? {
@@ -1524,6 +1862,7 @@ struct DnisPadlockChecks: Equatable {
     var timeWindowValid = false
     var zkRollupSettled = false
     var genesisAnchorValid = false
+    var roleBindingValid = true
 }
 
 struct DnisPadlockResult {
@@ -1538,12 +1877,21 @@ struct DnisPadlockResult {
 
 enum DnisZkTls {
     static func tbsDigest(_ cert: DnisZkTlsCertificate) -> [UInt8] {
-        DnisPrimitives.domainHash("ElysiumX2/HighLevelZkTLS/TBS/v1", [
+        let v1Fields = [
             cert.certSerialHex, cert.distributedId, cert.icFingerprintHex, cert.swarmName, cert.pchGlobalHex,
             cert.pchNameHex, cert.dualBindHex, String(cert.notBefore), String(cert.notAfter), cert.ecdsaP384PublicKeyPem,
             cert.hybridPublicKeyPem, cert.hybridPqcPublicKeyHex, String(cert.zkAcceptanceProof.epochNumber),
             cert.zkAcceptanceProof.epochRootHex, cert.zkAcceptanceProof.leafHashHex
-        ])
+        ]
+        if let roleDigest = cert.roleRecordDigestHex, !roleDigest.isEmpty {
+            return DnisPrimitives.domainHash("ElysiumX2/HighLevelZkTLS/TBS/v2", v1Fields + [
+                roleDigest,
+                cert.containerRole ?? "",
+                cert.containerMode ?? "",
+                cert.visibility ?? ""
+            ])
+        }
+        return DnisPrimitives.domainHash("ElysiumX2/HighLevelZkTLS/TBS/v1", v1Fields)
     }
 
     /// Native browser verifier. The namespace follows the scheme (dnis-gopher for gopher, elysium-irc for IRC).
@@ -1639,7 +1987,8 @@ enum DnisPadlock {
             return DnisPadlockResult(lockState: "amber", reason: "No Internal High-Level ZK-TLS certificate imported yet for \(parsed.canonical)", distributedId: parsed.canonical, icFingerprint: "", certFingerprint: "", checks: checks)
         }
         var result = DnisZkTls.verify(certificate: cert, expectedDistributedId: parsed.canonical, epochHeader: header, namespace: DnisNamespace.forScheme(parsed.scheme), nowMs: nowMs)
-        if result.lockState == "green" && (!daemon.enabled || daemon.reconnectState == "OFFLINE") {
+        let daemonOnline = InAppDnisDaemon.shared.isRunning || (daemon.enabled && daemon.reconnectState != "OFFLINE")
+        if result.lockState == "green" && !daemonOnline {
             result.lockState = "amber"
             result.reason = daemon.enabled
                 ? "ZK-TLS certificate valid; DNIS daemon is offline (fail-closed, zero clearnet fallback)"
@@ -2300,6 +2649,10 @@ final class DnisOnboardingSession {
     var ircLabel: String = IrcWizard.defaultLabel
     var ircPort: Int = DnisGateway.ircPort
     var daemonStatusNote: String?
+    var pendingRoleSelection: String?
+    var pendingModeSelection: String?
+    var pendingVisibilitySelection: String?
+    var showDeleteContainerConfirm: Bool = false
     var ircStatusNote: String?
     var pendingStartInAppDaemon: Bool = false
     var pendingOpenIshFallback: String?
@@ -2454,7 +2807,7 @@ final class DnisOnboardingSession {
     }
 
     private func exportButtonsHtml(_ token: String) -> String {
-        "<p><a href='\(wizardAct(token, "action=export&amp;what=private"))'><strong>Export Private Key</strong></a> · <a href='\(wizardAct(token, "action=export&amp;what=public"))'>Export Public Key (.pub)</a> · <a href='\(wizardAct(token, "action=export&amp;what=script"))'>Export Complete Script (.sh)</a></p>"
+        "<div class='dnis-btn-row'><a class='dnis-btn primary' href='\(wizardAct(token, "action=export&amp;what=private"))'>Export Private Key</a><a class='dnis-btn' href='\(wizardAct(token, "action=export&amp;what=public"))'>Export Public Key (.pub)</a><a class='dnis-btn' href='\(wizardAct(token, "action=export&amp;what=script"))'>Export Complete Script (.sh)</a></div>"
     }
 
     private func placementGuideHtml(_ label: String) -> String {
@@ -2505,7 +2858,7 @@ final class DnisOnboardingSession {
         let p = DnisWizard.paramsFor(r, flavor: selectedFlavor, tierMb: r.sshCredentials.nameCard.tierMb)
         let script = DnisWizard.buildScript(p)
         h += "<p>This one script installs iSH (Alpine) dependencies (<code>openssh git nodejs npm busybox curl tar</code>), places your SSH keys and config, clones and builds <code>elysiumx2-dnis-container</code>, writes your prepared container parameters, starts the localhost <code>127.0.0.1:\(p.port)</code> SSH listener, and connects. Copy it and paste it into iSH Shell, or export it as <code>\(e(DnisWizard.scriptFilename(p.label)))</code>. Termux is Android-only; on iOS the equivalent terminal is iSH Shell (Alpine Linux, uses <code>apk</code>).</p>"
-        h += "<p><a href='\(wizardAct(token, "action=copy-script"))'><strong>Copy Complete Script</strong></a> · <a href='\(wizardAct(token, "action=export&amp;what=script"))'>Export .sh</a></p>"
+        h += "<div class='dnis-btn-row'><a class='dnis-btn primary' href='\(wizardAct(token, "action=copy-script"))'>Copy Complete Script</a><a class='dnis-btn' href='\(wizardAct(token, "action=export&amp;what=script"))'>Export .sh</a></div>"
         if let note = lastExportNote { h += "<p style='color:#1f8a3b'>\(e(note))</p>" }
         h += "<pre id='wizard-script-text'>\(e(script))</pre>"
         h += "<p class='muted'>Prefer files? Save <code>\(e(DnisWizard.scriptFilename(p.label)))</code> with Export .sh into the iSH folder in the Files app, then in iSH run <code>sh /root/\(e(DnisWizard.scriptFilename(p.label)))</code> (files saved under iSH's Documents appear in its home or /root depending on your iSH version; use <code>ls</code> to locate it).</p>"
@@ -2565,21 +2918,21 @@ final class DnisOnboardingSession {
           <p>Live /health (127.0.0.1:17777): <strong style="color:\(liveOk ? "#1F8A3B" : "#e5534b")">\(liveOk ? "CONFIRMED RUNNING (HTTP 200)" : "NOT REACHABLE")</strong> · Clearnet IP fallback: <strong>disabled</strong></p>
           <p class="muted">\(e(confirm.message))</p>
           \(daemonStatusNote.map { "<p class='muted'>" + e($0) + "</p>" } ?? "")
-          <p>
-            <a href="\(wizardAct(actionToken, "action=run-daemon"))"><strong>Run Daemon</strong></a> ·
-            <a href="\(wizardAct(actionToken, "action=confirm-daemon"))"><strong>Confirm Daemon</strong></a> ·
-            <a href="\(wizardAct(actionToken, "action=refresh-status"))">Refresh status</a>
-          </p>
+          <div class="dnis-btn-row">
+            <a class="dnis-btn primary" href="\(wizardAct(actionToken, "action=run-daemon"))">Run Daemon</a>
+            <a class="dnis-btn" href="\(wizardAct(actionToken, "action=confirm-daemon"))">Confirm Daemon</a>
+            <a class="dnis-btn" href="\(wizardAct(actionToken, "action=refresh-status"))">Refresh status</a>
+          </div>
           <p>
             Keep daemon running in background: <strong>\(bgOn ? "ON" : "OFF (default)")</strong> —
             <a href="\(wizardAct(actionToken, "action=toggle-bg-keepalive&amp;enabled=" + (bgOn ? "0" : "1")))">\(bgOn ? "Turn OFF" : "Turn ON")</a>
           </p>
           <p class="muted">Battery note: keeping the daemon active in background uses extra battery on sideloaded iOS. When OFF, ElysiumX² uses iOS BGAppRefreshTask to renew temporary Zero-Knowledge liveness proofs automatically.</p>
-          <p>
-            <a href="\(wizardAct(actionToken, "action=run-ish-fallback"))">Open iSH (fallback)</a> ·
-            <a href="\(wizardAct(actionToken, "action=export&amp;what=script"))">Export install.sh</a> ·
-            <a href="\(wizardAct(actionToken, "action=copy-script"))">Copy script</a>
-          </p>
+          <div class="dnis-btn-row">
+            <a class="dnis-btn" href="\(wizardAct(actionToken, "action=run-ish-fallback"))">Open iSH (fallback)</a>
+            <a class="dnis-btn" href="\(wizardAct(actionToken, "action=export&amp;what=script"))">Export install.sh</a>
+            <a class="dnis-btn" href="\(wizardAct(actionToken, "action=copy-script"))">Copy script</a>
+          </div>
           <p class="muted">Primary mode runs the DNIS &amp; IRC daemon automatically inside ElysiumX². iSH fallback (iOS forbids one app from auto-launching another app's process): tapping Open iSH copies <code>install.sh</code> and opens iSH — paste into <code>install.sh</code> and run <code>sh install.sh</code>, then press Confirm Daemon.</p>
         """
         if let a = daemon.lastAudit, daemon.enabled {
@@ -2587,6 +2940,64 @@ final class DnisOnboardingSession {
         }
         html += "</div>"
 
+        let dmn = InAppDnisDaemon.shared
+        let curRole = dmn.containerRole
+        let curMode = dmn.containerMode
+        let curVis = dmn.visibility
+        let assignedBanner = dmn.activeRoleRecord?.alreadyAssignedBanner ?? ""
+        let pendingRole = pendingRoleSelection ?? curRole
+        let pendingMode = pendingModeSelection ?? curMode
+        let pendingVis = pendingVisibilitySelection ?? curVis
+        html += """
+        <div class="card">
+          <h3>Format Container Role &amp; Visibility</h3>
+          \(assignedBanner.isEmpty ? "" : "<p style='color:#1f8a3b'><strong>" + e(assignedBanner) + "</strong></p>")
+          <p><strong>Format container as:</strong></p>
+          <div class="dnis-btn-row">
+            <a class="dnis-btn \(pendingRole == "irc-forum" ? "primary" : "")" href="\(wizardAct(actionToken, "action=select-role&amp;role=irc-forum&amp;mode=irc-forum&amp;visibility=" + pendingVis))">\(pendingRole == "irc-forum" ? "✓ " : "")1) IRC chat forum</a>
+            <a class="dnis-btn \(pendingRole == "linux-kernel" ? "primary" : "")" href="\(wizardAct(actionToken, "action=select-role&amp;role=linux-kernel&amp;mode=" + (pendingMode == "private-desktop" ? "private-desktop" : "web-server") + "&amp;visibility=" + (pendingMode == "private-desktop" ? "private" : pendingVis)))">\(pendingRole == "linux-kernel" ? "✓ " : "")2) Linux kernel</a>
+          </div>
+        """
+        if pendingRole == "linux-kernel" {
+            html += """
+          <p><strong>Linux kernel mode:</strong></p>
+          <div class="dnis-btn-row">
+            <a class="dnis-btn \(pendingMode == "web-server" ? "primary" : "")" href="\(wizardAct(actionToken, "action=select-role&amp;role=linux-kernel&amp;mode=web-server&amp;visibility=" + pendingVis))">\(pendingMode == "web-server" ? "☑ " : "☐ ")Web server (public site)</a>
+            <a class="dnis-btn \(pendingMode == "private-desktop" ? "primary" : "")" href="\(wizardAct(actionToken, "action=select-role&amp;role=linux-kernel&amp;mode=private-desktop&amp;visibility=private"))">\(pendingMode == "private-desktop" ? "☑ " : "☐ ")Private container (desktop environment, owner-only, VNC-style)</a>
+          </div>
+          """
+        }
+        let visHtml: String
+        if pendingMode == "private-desktop" {
+            visHtml = "<span class='muted'>Private container mode is always Private (owner-only).</span>"
+        } else {
+            let pubCls = pendingVis == "public" ? "dnis-btn primary" : "dnis-btn"
+            let privCls = pendingVis == "private" ? "dnis-btn primary" : "dnis-btn"
+            let pubUrl = wizardAct(actionToken, "action=select-role&amp;role=\(pendingRole)&amp;mode=\(pendingMode)&amp;visibility=public")
+            let privUrl = wizardAct(actionToken, "action=select-role&amp;role=\(pendingRole)&amp;mode=\(pendingMode)&amp;visibility=private")
+            let pubLbl = pendingVis == "public" ? "✓ Public" : "Public"
+            let privLbl = pendingVis == "private" ? "✓ Private (owner-only)" : "Private (owner-only)"
+            visHtml = "<a class='\(pubCls)' href='\(pubUrl)'>\(pubLbl)</a><a class='\(privCls)' href='\(privUrl)'>\(privLbl)</a>"
+        }
+        html += "<p><strong>Visibility:</strong></p><div class='dnis-btn-row'>" + visHtml + "</div>"
+        if dmn.roleVerified && (pendingRole != curRole || pendingMode != curMode || pendingVis != curVis) {
+            html += """
+          <div class="card" style="border:1px solid #c47b00;margin-top:8px">
+            <p><strong>Reformat confirmation required:</strong> Changing from <code>\(e(curRole))/\(e(curMode)) (\(e(curVis)))</code> to <code>\(e(pendingRole))/\(e(pendingMode)) (\(e(pendingVis)))</code> exports a key backup snapshot and signs sequence + 1.</p>
+            <div class="dnis-btn-row">
+              <a class="dnis-btn" href="\(wizardAct(actionToken, "action=export&amp;what=private"))">Export keys first</a>
+              <a class="dnis-btn primary" href="\(wizardAct(actionToken, "action=set-role&amp;role=" + pendingRole + "&amp;mode=" + pendingMode + "&amp;visibility=" + pendingVis + "&amp;reformat=1&amp;confirm=1"))">Confirm Reformat</a>
+            </div>
+          </div>
+          """
+        }
+        html += """
+          <p class="muted">Active signed role: <code>\(e(curRole))/\(e(curMode))</code> · Visibility: <code>\(e(curVis))</code> · Role signature: <strong>\(dmn.roleVerified ? "Verified (Ed25519+ML-DSA-65)" : "Unverified")</strong>. Containers persist across app restarts in Application Support + Keychain.</p>
+          \(Self.persistentContainersCardHtml(actionToken: actionToken, confirmingDelete: showDeleteContainerConfirm))
+        """
+        html += """
+        </div>
+        """
         html += """
         <div class="card">
           <h3>Step 2 &amp; 3 · Network-Wide Token + Cryptographic DNIS Name</h3>
@@ -2602,7 +3013,7 @@ final class DnisOnboardingSession {
         if let r {
             html += """
             <p><strong>Step 2 · Browser Handshake Certificate (network-wide token):</strong> <code>\(e(r.networkToken.certificate.bhcId))</code> · self-signature \(DnisIdentity.verifyBrowserHandshake(r.networkToken.certificate).valid ? "✅ verified" : "❌ invalid")</p>
-            <p style="word-break:break-all"><strong>Step 3 · Distributed address:</strong> <code>\(e(r.distributedId))</code><br>IC_container (512-bit): <code>\(e(r.icFingerprintHex))</code><br>PCH_NAME: <code>\(e(r.pchNameHex))</code><br>DUAL_BIND: <code>\(e(r.dualBindHex))</code><br>PoW nonce: \(r.ceremony.powNonce) (\(r.ceremony.powDifficultyBits)-bit) · ceremony binding \(DnisIdentity.verifyCeremonyBinding(r.ceremony) ? "✅" : "❌")<br>Central registry queried: no · Persistent nodes required: no</p>
+            <p style="word-break:break-all"><strong>Step 3 · Distributed address:</strong> <code>\(e(r.distributedId))</code>\(UserDefaults.standard.bool(forKey: "elysium_developer_mode") ? "<br>IC_container (512-bit): <code>\(e(r.icFingerprintHex))</code><br>PCH_NAME: <code>\(e(r.pchNameHex))</code><br>DUAL_BIND: <code>\(e(r.dualBindHex))</code><br>PoW nonce: \(r.ceremony.powNonce) (\(r.ceremony.powDifficultyBits)-bit) · ceremony binding \(DnisIdentity.verifyCeremonyBinding(r.ceremony) ? "✅" : "❌")" : "")<br>Central registry queried: no · Persistent nodes required: no</p>
             """
         }
         html += "</div>"
@@ -2686,6 +3097,40 @@ final class DnisOnboardingSession {
           <p class="muted">Choosing Yes lets this node broadcast ZK-verified liveness and its node address through gossip; choosing No keeps it local / direct-invite only. <a href="\(DnisGateway.discoverabilityWikiUrl)">Learn more: Zero-Knowledge Discoverability and Gossip</a></p>
         </div>
         """
+    }
+
+    /// INT-GUI2: "Assigned Persistent Containers" list with per-container auto-restart status and Delete button +
+    /// warning card, matching Android DnisPages.kt (PLAN-v2 §1b).
+    static func wizardActStatic(_ token: String, _ query: String) -> String {
+        "elysium://dnis?token=\(DnisOnboardingSession.escapeHtml(token))&amp;\(query)"
+    }
+
+    static func persistentContainersCardHtml(actionToken: String, confirmingDelete: Bool) -> String {
+        let e = DnisOnboardingSession.escapeHtml
+        let st = InAppDnisDaemon.shared.persistentContainerStatus()
+        guard st.assigned else {
+            if st.status.hasPrefix("Deleted") {
+                return "<div class='card' id='persistent-containers'><h3>Assigned Persistent Containers</h3><p class='muted'>" + e(st.status) + "</p></div>"
+            }
+            return ""
+        }
+        let statusHtml = st.running
+            ? "<span style='color:#1f8a3b;font-weight:700'>" + e(st.status) + "</span>"
+            : "<span class='muted'>" + e(st.status) + "</span>"
+        var h = "<div class='card' id='persistent-containers'><h3>Assigned Persistent Containers</h3>"
+        h += "<p><strong>" + e(st.role + "/" + st.mode) + "</strong> (" + e(st.visibility) + ") · <code>elysium://" + e(st.nodeAddress) + ".elysium</code> · " + statusHtml + " "
+        h += "<a class='dnis-btn' style='border-color:#c62828;color:#e5534b' href='" + wizardActStatic(actionToken, "action=prompt-delete-container") + "'>Delete container</a></p>"
+        if confirmingDelete {
+            h += "<div class='card' id='delete-container-warning' style='border:2px solid #c62828;margin-top:8px'>"
+            h += "<p style='color:#e5534b'><strong>This permanently deletes " + e(st.role + "/" + st.mode) + " at " + e(st.nodeAddress) + ", its keys and data. Export keys first?</strong></p>"
+            h += "<div class='dnis-btn-row'>"
+            h += "<a class='dnis-btn' href='" + wizardActStatic(actionToken, "action=export&amp;what=private") + "'>Export keys</a>"
+            h += "<a class='dnis-btn' style='background:#c62828;border-color:#c62828;color:#fff' href='" + wizardActStatic(actionToken, "action=confirm-delete-container") + "'>Delete permanently</a>"
+            h += "<a class='dnis-btn' href='" + wizardActStatic(actionToken, "action=cancel-delete-container") + "'>Cancel</a>"
+            h += "</div></div>"
+        }
+        h += "</div>"
+        return h
     }
 
     func renderIrcWizardHtml(status: DnisGateway.IrcStatus, actionToken: String = DnisActionGuard.token()) -> String {
@@ -2812,7 +3257,30 @@ final class DnisOnboardingSession {
             pendingStartInAppDaemon = true
             pendingPollTarget = "dnis"
             daemonStatusNote = "Starting in-app DNIS & IRC daemon (127.0.0.1:17777 / 17780) and polling /health..."
-        case "confirm-daemon", "refresh-status":
+        case "select-role":
+            pendingRoleSelection = v("role")
+            pendingModeSelection = v("mode")
+            pendingVisibilitySelection = v("visibility")
+        case "set-role":
+            let role = v("role") ?? "linux-kernel"
+            let mode = v("mode") ?? "web-server"
+            let vis = v("visibility") ?? "public"
+            let reformat = v("reformat") == "1"
+            let confirm = v("confirm") == "1"
+            let res = InAppDnisDaemon.shared.updateContainerRole(role: role, mode: mode, visibility: vis, reformat: reformat, confirmReformat: confirm)
+            daemonStatusNote = res.message
+            if res.ok && !res.alreadyAssigned {
+                pendingRoleSelection = nil; pendingModeSelection = nil; pendingVisibilitySelection = nil
+            }
+        case "prompt-delete-container":
+            showDeleteContainerConfirm = true
+        case "cancel-delete-container":
+            showDeleteContainerConfirm = false
+        case "confirm-delete-container":
+            showDeleteContainerConfirm = false
+            let delRes = InAppDnisDaemon.shared.deleteContainerWithSignedTombstone()
+            daemonStatusNote = delRes.message
+                case "confirm-daemon", "refresh-status":
             _ = probeDnisHealth()
         case "toggle-bg-keepalive":
             InAppDnisDaemon.shared.keepAliveBackground = (v("enabled") == "1")
@@ -2904,16 +3372,45 @@ final class DnisOnboardingSession {
 
 /// DNIS page rendering for a navigated distributed address (fail-closed when the daemon is off/offline).
 enum DnisSiteRenderer {
-    static func renderLiveHtml(load: DnisGateway.LiveLoad, checks: DnisGateway.RouterChecks?) -> (title: String, html: String, isRawDocument: Bool) {
+    /// INT-GUI2: removes daemon-rendered technical detail (role digest, ZK liveness epoch, developer-only blocks)
+    /// from end-user pages. Called only when Developer Mode is off.
+    static func stripDeveloperOnlyHtml(_ html: String) -> String {
+        var out = html
+        let patterns = [
+            #"<p class='dnis-dev-only' data-dnis-dev='1'>[\s\S]*?</p>"#,
+            #"<p[^>]*>\s*ZK Liveness Epoch:[\s\S]*?</p>"#,
+            #"<p[^>]*>\s*Role Digest:[\s\S]*?</p>"#,
+        ]
+        for p in patterns {
+            if let re = try? NSRegularExpression(pattern: p, options: [.caseInsensitive]) {
+                out = re.stringByReplacingMatches(in: out, options: [], range: NSRange(out.startIndex..., in: out), withTemplate: "")
+            }
+        }
+        return out
+    }
+
+    static func renderLiveHtml(load: DnisGateway.LiveLoad, checks: DnisGateway.RouterChecks?, verification: DnisGateway.NodeVerification? = nil, developerMode: Bool = false) -> (title: String, html: String, isRawDocument: Bool) {
         let e = DnisOnboardingSession.escapeHtml
         if load.state != .failClosed, let resp = load.response {
             let ct = (resp.header("content-type") ?? "text/html").lowercased()
             let headersList = resp.dnisHeaders.sorted { $0.key < $1.key }.map { "\(e($0.key)): \(e($0.value))" }.joined(separator: " · ")
-            let banner = load.state == .viewOnly
-                ? "<div style='background:#1F3A26;color:#E8EAED;padding:8px 12px;font-size:12px;font-family:-apple-system,sans-serif'>View-only default network page · \(headersList)</div>"
-                : (headersList.isEmpty ? "" : "<div style='background:#1B2028;color:#9AA0A6;padding:6px 12px;font-size:11px;font-family:-apple-system,sans-serif'>\(headersList)</div>")
+            var banner = ""
+            if let v = verification {
+                let bg = v.padlock == "green" ? "#163320" : (v.padlock == "red" ? "#3B1818" : "#3A2B12")
+                let dot = v.padlock == "green" ? "🟢" : (v.padlock == "red" ? "🔴" : "🟠")
+                let roleStr = (v.containerRole != nil && v.containerMode != nil) ? " · \(e(v.containerRole!))/\(e(v.containerMode!)) (\(e(v.visibility ?? "public")))" : ""
+                banner += "<div style='background:\(bg);color:#E8EAED;padding:8px 12px;font-size:12px;font-family:-apple-system,sans-serif'>\(dot) <strong>\(e(v.endUserStatusLabel))</strong> · <code>\(e(v.displayAddress))</code>\(roleStr)</div>"
+            }
+            if developerMode && !headersList.isEmpty {
+                banner += "<div style='background:#1B2028;color:#9AA0A6;padding:6px 12px;font-size:11px;font-family:-apple-system,sans-serif'>\(headersList)</div>"
+            }
             if ct.contains("text/html") {
-                let raw = resp.text()
+                var raw = resp.text()
+                if !developerMode {
+                    raw = DnisSiteRenderer.stripDeveloperOnlyHtml(raw)
+                } else {
+                    raw = raw.replacingOccurrences(of: "class='dnis-dev-only' data-dnis-dev='1'", with: "class='dnis-dev-only'")
+                }
                 if let bodyIdx = raw.range(of: "<body", options: .caseInsensitive),
                    let closeIdx = raw[bodyIdx.lowerBound...].range(of: ">") {
                     var injected = raw
@@ -2924,13 +3421,14 @@ enum DnisSiteRenderer {
             }
             return ("DNIS · \(load.parsed.canonical)", banner + "<pre>" + e(resp.text()) + "</pre>", false)
         }
-        var body = "<div class='card' id='dnis-fail-closed' style='border:2px solid #c62828'><h3 style='color:#e5534b'>Fail-closed: \(e(load.parsed.scheme))://\(e(load.parsed.canonical))</h3>"
+        var body = "<div style='background:#3B1818;color:#E8EAED;padding:8px 12px;font-size:12px;font-family:-apple-system,sans-serif'>🔴 <strong>Blocked for this node only</strong> · <code>\(e(load.parsed.displayAddress))</code></div>"
+        body += "<div class='card' id='dnis-fail-closed' style='border:2px solid #c62828'><h3 style='color:#e5534b'>Blocked for this node only: \(e(load.parsed.displayAddress))</h3>"
         body += "<p>\(e(load.reason))</p>"
-        if let resp = load.response {
+        if developerMode, let resp = load.response {
             body += "<p class='muted'>Gateway HTTP status: \(resp.status)</p><pre>\(e(String(resp.text().prefix(1500))))</pre>"
         }
         body += "<p class='muted'>Only this node address is affected; every other DNIS node address, IRC container and normal website keeps working.</p></div>"
-        if let checks {
+        if developerMode, let checks {
             body += "<div class='card'><h3>Local DNIS router checks (127.0.0.1:17777)</h3>"
             body += "<p><code>/api/verify-registration</code>: \(checks.registration == nil ? "unreachable" : "ok")</p>"
             body += "<p><code>/api/gossip-ping</code>: \(checks.gossip == nil ? "unreachable" : "ok")</p>"
@@ -3139,5 +3637,726 @@ enum DnisActionGuard {
             lastRejected = decision.reason
         }
         return decision
+    }
+}
+
+
+// MARK: - CONTRACT-v2 §1 Signed Container Role Record & Chain
+
+struct DnisIrcCrossSignature: Equatable {
+    let ircHostAddress: String
+    let ircRootClassicalPublicKeyPem: String
+    let ircRootEd25519PublicKeyHex: String
+    let ed25519SignatureBase64: String
+    let mlDsaPublicKeyHex: String?
+    let mlDsaSignatureHex: String?
+
+    func toJson() -> [String: Any] {
+        var out: [String: Any] = [
+            "ircHostAddress": ircHostAddress,
+            "ircRootClassicalPublicKeyPem": ircRootClassicalPublicKeyPem,
+            "ircRootEd25519PublicKeyHex": ircRootEd25519PublicKeyHex,
+            "ed25519SignatureBase64": ed25519SignatureBase64
+        ]
+        if let pk = mlDsaPublicKeyHex, !pk.isEmpty { out["mlDsaPublicKeyHex"] = pk }
+        if let sig = mlDsaSignatureHex, !sig.isEmpty { out["mlDsaSignatureHex"] = sig }
+        return out
+    }
+
+    init(
+        ircHostAddress: String,
+        ircRootClassicalPublicKeyPem: String,
+        ircRootEd25519PublicKeyHex: String,
+        ed25519SignatureBase64: String,
+        mlDsaPublicKeyHex: String? = nil,
+        mlDsaSignatureHex: String? = nil
+    ) {
+        self.ircHostAddress = ircHostAddress
+        self.ircRootClassicalPublicKeyPem = ircRootClassicalPublicKeyPem
+        self.ircRootEd25519PublicKeyHex = ircRootEd25519PublicKeyHex
+        self.ed25519SignatureBase64 = ed25519SignatureBase64
+        self.mlDsaPublicKeyHex = mlDsaPublicKeyHex
+        self.mlDsaSignatureHex = mlDsaSignatureHex
+    }
+
+    init?(json: [String: Any]) {
+        guard let host = json["ircHostAddress"] as? String,
+              let pem = json["ircRootClassicalPublicKeyPem"] as? String,
+              let sig = json["ed25519SignatureBase64"] as? String else { return nil }
+        self.ircHostAddress = host
+        self.ircRootClassicalPublicKeyPem = pem
+        self.ircRootEd25519PublicKeyHex = (json["ircRootEd25519PublicKeyHex"] as? String) ?? ""
+        self.ed25519SignatureBase64 = sig
+        self.mlDsaPublicKeyHex = json["mlDsaPublicKeyHex"] as? String
+        self.mlDsaSignatureHex = json["mlDsaSignatureHex"] as? String
+    }
+}
+
+struct DnisContainerRoleRecord: Equatable {
+    static let schemaVersion = "elysiumx2-dnis-container-role/1"
+    static let zeroDigest = String(repeating: "0", count: 64)
+
+    let schema: String
+    let role: String        // "linux-kernel" | "irc-forum"
+    let mode: String        // "web-server" | "private-desktop" | "irc-forum"
+    let visibility: String  // "public" | "private"
+    let sequence: Int
+    let previousDigest: String
+    let genesisAnchor: String
+    let nodeAddress: String
+    let ceremonyDigest: String
+    let issuedAt: Int64
+    let issuerClassicalPublicKeyPem: String
+    let issuerPqcPublicKeyHex: String
+    let signature: [String: Any]
+    let ircCrossSignature: DnisIrcCrossSignature?
+    let recordDigestHex: String
+
+    static func == (lhs: DnisContainerRoleRecord, rhs: DnisContainerRoleRecord) -> Bool {
+        lhs.schema == rhs.schema && lhs.role == rhs.role && lhs.mode == rhs.mode &&
+        lhs.visibility == rhs.visibility && lhs.sequence == rhs.sequence &&
+        lhs.previousDigest == rhs.previousDigest && lhs.genesisAnchor == rhs.genesisAnchor &&
+        lhs.nodeAddress == rhs.nodeAddress && lhs.ceremonyDigest == rhs.ceremonyDigest &&
+        lhs.issuedAt == rhs.issuedAt && lhs.recordDigestHex == rhs.recordDigestHex &&
+        lhs.ircCrossSignature == rhs.ircCrossSignature
+    }
+
+    var alreadyAssignedBanner: String {
+        "This container is cryptographically already assigned: \(role)/\(mode) at \(nodeAddress)"
+    }
+
+    static func isValidCombination(role: String, mode: String, visibility: String) -> Bool {
+        guard visibility == "public" || visibility == "private" else { return false }
+        if role == "linux-kernel" && mode == "web-server" { return true }
+        if role == "linux-kernel" && mode == "private-desktop" { return visibility == "private" }
+        if role == "irc-forum" && mode == "irc-forum" { return true }
+        return false
+    }
+
+    static func normalizePem(_ pem: String) -> String {
+        pem.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    }
+
+    static func signingTranscript(
+        schema: String = schemaVersion,
+        role: String,
+        mode: String,
+        visibility: String,
+        sequence: Int,
+        previousDigest: String,
+        genesisAnchor: String,
+        nodeAddress: String,
+        ceremonyDigest: String,
+        issuedAt: Int64,
+        issuerClassicalPublicKeyPem: String,
+        issuerPqcPublicKeyHex: String
+    ) -> [UInt8] {
+        DnisPrimitives.domainHash("ElysiumX2/DNIS/ContainerRole/v1", [
+            schema,
+            role,
+            mode,
+            visibility,
+            String(sequence),
+            previousDigest.lowercased(),
+            genesisAnchor.lowercased(),
+            nodeAddress,
+            ceremonyDigest.lowercased(),
+            String(issuedAt),
+            normalizePem(issuerClassicalPublicKeyPem),
+            issuerPqcPublicKeyHex.lowercased()
+        ])
+    }
+
+    static func ircCrossTranscript(
+        signingTranscriptHex: String,
+        ircHostAddress: String,
+        ircRootClassicalPublicKeyPem: String
+    ) -> [UInt8] {
+        DnisPrimitives.domainHash("ElysiumX2/DNIS/ContainerRoleIrcCrossSig/v1", [
+            signingTranscriptHex.lowercased(),
+            ircHostAddress,
+            normalizePem(ircRootClassicalPublicKeyPem)
+        ])
+    }
+
+    static func computeRecordDigestHex(
+        signingTranscriptHex: String,
+        classicalSigBase64: String,
+        pqcSignatureHex: String,
+        ircEd25519SigBase64: String,
+        ircMlDsaSigHex: String
+    ) -> String {
+        DnisHex.encode(DnisPrimitives.domainHash("ElysiumX2/DNIS/ContainerRoleDigest/v1", [
+            signingTranscriptHex.lowercased(),
+            classicalSigBase64,
+            pqcSignatureHex.lowercased(),
+            ircEd25519SigBase64,
+            ircMlDsaSigHex.lowercased()
+        ]))
+    }
+
+    static func reformatChallengeTranscript(
+        nodeAddress: String,
+        currentRecordDigestHex: String,
+        nonceHex: String,
+        newRole: String,
+        newMode: String,
+        newVisibility: String
+    ) -> [UInt8] {
+        DnisPrimitives.domainHash("ElysiumX2/DNIS/RoleReformatChallenge/v1", [
+            nodeAddress,
+            currentRecordDigestHex.lowercased(),
+            nonceHex.lowercased(),
+            newRole,
+            newMode,
+            newVisibility
+        ])
+    }
+
+    func toJson() -> [String: Any] {
+        var out: [String: Any] = [
+            "schema": schema,
+            "role": role,
+            "mode": mode,
+            "visibility": visibility,
+            "sequence": sequence,
+            "previousDigest": previousDigest,
+            "genesisAnchor": genesisAnchor,
+            "nodeAddress": nodeAddress,
+            "ceremonyDigest": ceremonyDigest,
+            "issuedAt": issuedAt,
+            "issuerClassicalPublicKeyPem": issuerClassicalPublicKeyPem,
+            "issuerPqcPublicKeyHex": issuerPqcPublicKeyHex,
+            "signature": signature,
+            "recordDigestHex": recordDigestHex
+        ]
+        if let cross = ircCrossSignature {
+            out["ircCrossSignature"] = cross.toJson()
+        }
+        return out
+    }
+
+    init(
+        schema: String = DnisContainerRoleRecord.schemaVersion,
+        role: String,
+        mode: String,
+        visibility: String,
+        sequence: Int,
+        previousDigest: String,
+        genesisAnchor: String,
+        nodeAddress: String,
+        ceremonyDigest: String,
+        issuedAt: Int64,
+        issuerClassicalPublicKeyPem: String,
+        issuerPqcPublicKeyHex: String,
+        signature: [String: Any],
+        ircCrossSignature: DnisIrcCrossSignature?,
+        recordDigestHex: String
+    ) {
+        self.schema = schema
+        self.role = role
+        self.mode = mode
+        self.visibility = visibility
+        self.sequence = sequence
+        self.previousDigest = previousDigest
+        self.genesisAnchor = genesisAnchor
+        self.nodeAddress = nodeAddress
+        self.ceremonyDigest = ceremonyDigest
+        self.issuedAt = issuedAt
+        self.issuerClassicalPublicKeyPem = issuerClassicalPublicKeyPem
+        self.issuerPqcPublicKeyHex = issuerPqcPublicKeyHex
+        self.signature = signature
+        self.ircCrossSignature = ircCrossSignature
+        self.recordDigestHex = recordDigestHex
+    }
+
+    init?(json: [String: Any]) {
+        guard let schema = json["schema"] as? String,
+              let role = json["role"] as? String,
+              let mode = json["mode"] as? String,
+              let visibility = json["visibility"] as? String,
+              let seq = DnisJson.int64(json["sequence"]),
+              let prev = json["previousDigest"] as? String,
+              let genesis = json["genesisAnchor"] as? String,
+              let nodeAddr = json["nodeAddress"] as? String,
+              let ceremony = json["ceremonyDigest"] as? String,
+              let issued = DnisJson.int64(json["issuedAt"]),
+              let edPem = json["issuerClassicalPublicKeyPem"] as? String,
+              let pqcHex = json["issuerPqcPublicKeyHex"] as? String,
+              let sig = json["signature"] as? [String: Any],
+              let digest = json["recordDigestHex"] as? String else { return nil }
+        self.schema = schema
+        self.role = role
+        self.mode = mode
+        self.visibility = visibility
+        self.sequence = Int(seq)
+        self.previousDigest = prev
+        self.genesisAnchor = genesis
+        self.nodeAddress = nodeAddr
+        self.ceremonyDigest = ceremony
+        self.issuedAt = issued
+        self.issuerClassicalPublicKeyPem = edPem
+        self.issuerPqcPublicKeyHex = pqcHex
+        self.signature = sig
+        if let crossJson = json["ircCrossSignature"] as? [String: Any] {
+            self.ircCrossSignature = DnisIrcCrossSignature(json: crossJson)
+        } else {
+            self.ircCrossSignature = nil
+        }
+        self.recordDigestHex = digest
+    }
+
+    func verify(expectedNodeAddress: String? = nil, verifySigFn: (Data, [String: Any], String, String) -> Bool) -> (valid: Bool, reason: String) {
+        guard schema == Self.schemaVersion else { return (false, "Unsupported role schema: \(schema)") }
+        guard Self.isValidCombination(role: role, mode: mode, visibility: visibility) else {
+            return (false, "Invalid role/mode/visibility combination: \(role)/\(mode)/\(visibility)")
+        }
+        guard sequence >= 1 else { return (false, "Sequence must be >= 1") }
+        if sequence == 1 && previousDigest.lowercased() != Self.zeroDigest {
+            return (false, "Sequence 1 must have all-zero previousDigest")
+        }
+        if sequence > 1 && (previousDigest.count != 64 || previousDigest.lowercased() == Self.zeroDigest) {
+            return (false, "Sequence > 1 must chain to previous 64-hex digest")
+        }
+        guard let normAddr = DnisAddress.normalizeDistributedId(nodeAddress), normAddr == nodeAddress else {
+            return (false, "nodeAddress must be canonical label.nodeId without .elysium")
+        }
+        if let expected = expectedNodeAddress, expected != nodeAddress {
+            return (false, "nodeAddress mismatch: expected \(expected), got \(nodeAddress)")
+        }
+        guard genesisAnchor.count == 128,
+              genesisAnchor.lowercased() == DnisGenesis.anchorHex.lowercased(),
+              ceremonyDigest.count == 64 else {
+            return (false, "genesisAnchor must be 128-hex canonical DnisGenesis.anchorHex and ceremonyDigest must be 64-char hex")
+        }
+        if !GarlicPeerTransport.verifySiteIdentityBinding(distributedId: nodeAddress, classicalPublicKeyPem: issuerClassicalPublicKeyPem, pqcPublicKeyHex: issuerPqcPublicKeyHex) {
+            return (false, "Issuer hybrid key does not bind to nodeAddress \(nodeAddress)")
+        }
+
+        let transcript = Self.signingTranscript(
+            schema: schema, role: role, mode: mode, visibility: visibility,
+            sequence: sequence, previousDigest: previousDigest, genesisAnchor: genesisAnchor,
+            nodeAddress: nodeAddress, ceremonyDigest: ceremonyDigest, issuedAt: issuedAt,
+            issuerClassicalPublicKeyPem: issuerClassicalPublicKeyPem,
+            issuerPqcPublicKeyHex: issuerPqcPublicKeyHex
+        )
+        let transcriptHex = DnisHex.encode(transcript)
+
+        guard verifySigFn(Data(transcript), signature, issuerClassicalPublicKeyPem, issuerPqcPublicKeyHex) else {
+            return (false, "Hybrid Ed25519+ML-DSA-65 role signature verification failed")
+        }
+
+        let classicalSig = (signature["classicalSigBase64"] as? String) ?? ""
+        let pqcSig = (signature["pqcSignatureHex"] as? String) ?? ""
+        var ircEdSig = ""
+        var ircMlSig = ""
+
+        if role == "irc-forum" || mode == "irc-forum" {
+            guard let cross = ircCrossSignature else {
+                return (false, "IRC forum role requires ircCrossSignature")
+            }
+            guard let normIrc = DnisAddress.normalizeDistributedId(cross.ircHostAddress), normIrc == cross.ircHostAddress else {
+                return (false, "ircCrossSignature.ircHostAddress must be canonical label.nodeId")
+            }
+            if let dotIdx = normIrc.firstIndex(of: "."),
+               let rawIrcEd = GarlicPeerTransport.rawKeyFromPem32(cross.ircRootClassicalPublicKeyPem) {
+                let ircLbl = String(normIrc[..<dotIdx])
+                let expectedIrcAddr = DnisIdentity.deriveIrcHostAddress(pubkeyBytes: rawIrcEd, label: ircLbl)
+                guard expectedIrcAddr == normIrc else {
+                    return (false, "ircCrossSignature.ircHostAddress does not bind to ircRootClassicalPublicKeyPem")
+                }
+            } else {
+                return (false, "Invalid ircRootClassicalPublicKeyPem for IRC cross-signature binding")
+            }
+            let crossT = Self.ircCrossTranscript(
+                signingTranscriptHex: transcriptHex,
+                ircHostAddress: cross.ircHostAddress,
+                ircRootClassicalPublicKeyPem: cross.ircRootClassicalPublicKeyPem
+            )
+            guard DnisEd25519.verify(publicKeyPem: cross.ircRootClassicalPublicKeyPem, message: crossT, signatureBase64: cross.ed25519SignatureBase64) else {
+                return (false, "IRC root Ed25519 cross-signature verification failed")
+            }
+            if let mlPk = cross.mlDsaPublicKeyHex, !mlPk.isEmpty, let mlSig = cross.mlDsaSignatureHex, !mlSig.isEmpty {
+                let pkLower = mlPk.lowercased()
+                let rawPkHex = pkLower.hasPrefix(InAppDnisDaemon.mlDsa65SpkiPrefixHex)
+                    ? String(pkLower.dropFirst(InAppDnisDaemon.mlDsa65SpkiPrefixHex.count))
+                    : pkLower
+                guard let rawPk = DnisHex.decode(rawPkHex), rawPk.count == MlDsa.publicKeyLength,
+                      let sigB = DnisHex.decode(mlSig),
+                      MlDsa.verify(signature: sigB, message: crossT, publicKey: rawPk) else {
+                    return (false, "IRC root ML-DSA-65 cross-signature verification failed")
+                }
+                ircMlSig = mlSig
+            }
+            ircEdSig = cross.ed25519SignatureBase64
+        }
+
+        let expectedDigest = Self.computeRecordDigestHex(
+            signingTranscriptHex: transcriptHex,
+            classicalSigBase64: classicalSig,
+            pqcSignatureHex: pqcSig,
+            ircEd25519SigBase64: ircEdSig,
+            ircMlDsaSigHex: ircMlSig
+        )
+        guard DnisPrimitives.constantTimeEqualHex(expectedDigest, recordDigestHex) else {
+            return (false, "recordDigestHex mismatch")
+        }
+        return (true, "Verified container role \(role)/\(mode) (\(visibility), seq=\(sequence))")
+    }
+
+    static func verifyChain(
+        _ chain: [DnisContainerRoleRecord],
+        active: DnisContainerRoleRecord,
+        expectedNodeAddress: String? = nil,
+        verifySigFn: (Data, [String: Any], String, String) -> Bool
+    ) -> (valid: Bool, reason: String) {
+        guard !chain.isEmpty else { return (false, "Role chain is empty") }
+        for (i, rec) in chain.enumerated() {
+            let check = rec.verify(expectedNodeAddress: expectedNodeAddress, verifySigFn: verifySigFn)
+            guard check.valid else { return (false, "Chain entry \(i): \(check.reason)") }
+            if i == 0 {
+                guard rec.sequence == 1 && rec.previousDigest.lowercased() == Self.zeroDigest else {
+                    return (false, "Chain entry 0 must start at sequence 1 with zero previousDigest")
+                }
+            } else {
+                let prev = chain[i - 1]
+                guard rec.sequence == prev.sequence + 1 else {
+                    return (false, "Chain entry \(i) non-monotonic sequence (rollback/gap detected)")
+                }
+                guard DnisPrimitives.constantTimeEqualHex(rec.previousDigest, prev.recordDigestHex) else {
+                    return (false, "Chain entry \(i) previousDigest mismatch")
+                }
+                guard rec.nodeAddress == prev.nodeAddress && rec.genesisAnchor.lowercased() == prev.genesisAnchor.lowercased() else {
+                    return (false, "Chain entry \(i) nodeAddress/genesisAnchor changed")
+                }
+                guard rec.issuedAt >= prev.issuedAt else {
+                    return (false, "Chain entry \(i) timestamp regressed")
+                }
+            }
+        }
+        guard let last = chain.last, last == active else {
+            return (false, "Active container-role.json does not match chain tip (rollback/replay rejected)")
+        }
+        return (true, "Verified role chain (\(chain.count) record(s), active=\(active.role)/\(active.mode))")
+    }
+}
+
+
+extension DnisZkAcceptanceProof {
+    func toJson() -> [String: Any] {
+        [
+            "version": version,
+            "epochNumber": epochNumber,
+            "epochRootHex": epochRootHex,
+            "distributedId": distributedId,
+            "icFingerprintHex": icFingerprintHex,
+            "blindedOwnerHandleHex": blindedOwnerHandleHex,
+            "leafHashHex": leafHashHex,
+            "merklePath": merklePath.map { ["siblingHex": $0.siblingHex, "position": $0.position] },
+            "fiatShamirChallengeHex": fiatShamirChallengeHex,
+            "zkWitnessResponseHex": zkWitnessResponseHex,
+            "settledAt": settledAt
+        ]
+    }
+}
+
+extension DnisEpochHeader {
+    func toJson() -> [String: Any] {
+        [
+            "epochNumber": epochNumber,
+            "genesisLeaf0Hex": genesisLeaf0Hex,
+            "prevEpochRootHex": prevEpochRootHex,
+            "stateRootHex": stateRootHex,
+            "recursiveAccumulatorHex": recursiveAccumulatorHex,
+            "operationCount": operationCount,
+            "settledAt": settledAt
+        ]
+    }
+}
+
+extension DnisZkTlsCertificate {
+    func toJson() -> [String: Any] {
+        var out: [String: Any] = [
+            "version": version,
+            "certSerialHex": certSerialHex,
+            "distributedId": distributedId,
+            "icFingerprintHex": icFingerprintHex,
+            "swarmName": swarmName,
+            "pchGlobalHex": pchGlobalHex,
+            "pchNameHex": pchNameHex,
+            "dualBindHex": dualBindHex,
+            "notBefore": notBefore,
+            "notAfter": notAfter,
+            "ecdsaP384PublicKeyPem": ecdsaP384PublicKeyPem,
+            "hybridPublicKeyPem": hybridPublicKeyPem,
+            "hybridPqcPublicKeyHex": hybridPqcPublicKeyHex,
+            "zkAcceptanceProof": zkAcceptanceProof.toJson(),
+            "ecdsaP384SignatureBase64": ecdsaP384SignatureBase64,
+            "hybridBindingSignature": [
+                "suiteId": hybridBindingSignature.suiteId,
+                "classicalSigBase64": hybridBindingSignature.classicalSigBase64,
+                "pqcTranscriptTagHex": hybridBindingSignature.pqcTranscriptTagHex,
+                "pqcPublicKeyHex": hybridBindingSignature.pqcPublicKeyHex
+            ],
+            "certFingerprintHex": certFingerprintHex
+        ]
+        if let r = roleRecordDigestHex, !r.isEmpty { out["roleRecordDigestHex"] = r }
+        if let cr = containerRole, !cr.isEmpty { out["containerRole"] = cr }
+        if let cm = containerMode, !cm.isEmpty { out["containerMode"] = cm }
+        if let vis = visibility, !vis.isEmpty { out["visibility"] = vis }
+        return out
+    }
+}
+
+extension DnisZkTls {
+    /// Issues a real, cryptographically valid High-Level ZK-TLS certificate + settled epoch header
+    /// bound to the node's canonical address and active signed ContainerRoleRecord (CONTRACT-v2 §4.3).
+    static func issueLocalCertificate(
+        canonicalAddress: String,
+        hybridKeyPair: DnisHybridKeyPair,
+        roleRecord: DnisContainerRoleRecord?,
+        swarm: DnisSwarmConfig = .publicSwarm,
+        namespace: DnisNamespace = .web,
+        nowMs: Int64 = DnisPrimitives.nowMs()
+    ) -> (certificate: DnisZkTlsCertificate, epochHeader: DnisEpochHeader)? {
+        guard let norm = DnisAddress.normalizeDistributedId(canonicalAddress) else { return nil }
+        var icPre: [UInt8] = Array("ElysiumX2/DNIS/LocalIC/v2:".utf8)
+        icPre += Array(norm.utf8)
+        icPre += Array(hybridKeyPair.classicalPublicKeyPem.utf8)
+        icPre += Array(hybridKeyPair.pqcPublicKeyHex.utf8)
+        let icBuf = Keccak.sha3_512(icPre)
+        let icHex = DnisHex.encode(icBuf)
+        guard let dual = DnisPch.computeDualMatchBundle(swarm: swarm, namespace: namespace, distributedId: norm, icFingerprint: icBuf, suiteId: hybridKeyPair.suiteId) else { return nil }
+
+        let blinded = DnisHex.encode(DnisPrimitives.domainHash("ElysiumX2/DNIS/BlindedOwner/v1", [norm, icHex, hybridKeyPair.classicalPublicKeyPem]))
+        let leafHash = DnisHex.encode(DnisPrimitives.domainHash("ElysiumX2/ZKAccept/Leaf/v1", [norm, icHex, blinded]))
+        let genesisLeaf0 = DnisGenesis.merkleRootHex
+        let genesisBytes = DnisHex.decode(genesisLeaf0) ?? []
+        let leafBytes = DnisHex.decode(leafHash) ?? []
+        let epochRootHex = DnisHex.encode(DnisRollup.hashNode(genesisBytes, leafBytes))
+        let recursiveAccHex = DnisHex.encode(DnisPrimitives.domainHash("ElysiumX2/ZKAccept/Acc/v1", [genesisLeaf0, epochRootHex, "1"]))
+        let challengeHex = DnisHex.encode(DnisPrimitives.domainHash("ElysiumX2/ZKAccept/Challenge/v1", ["1", epochRootHex, norm, icHex, blinded, leafHash]))
+        let witnessRespHex = DnisHex.encode(DnisPrimitives.domainHash("ElysiumX2/ZKAccept/Response/v1", [challengeHex, recursiveAccHex, icHex, blinded]))
+
+        let proof = DnisZkAcceptanceProof(
+            version: 1,
+            epochNumber: 1,
+            epochRootHex: epochRootHex,
+            distributedId: norm,
+            icFingerprintHex: icHex,
+            blindedOwnerHandleHex: blinded,
+            leafHashHex: leafHash,
+            merklePath: [DnisMerkleStep(siblingHex: genesisLeaf0, position: "left")],
+            fiatShamirChallengeHex: challengeHex,
+            zkWitnessResponseHex: witnessRespHex,
+            settledAt: nowMs
+        )
+        let header = DnisEpochHeader(
+            epochNumber: 1,
+            genesisLeaf0Hex: genesisLeaf0,
+            prevEpochRootHex: genesisLeaf0,
+            stateRootHex: epochRootHex,
+            recursiveAccumulatorHex: recursiveAccHex,
+            operationCount: 1,
+            settledAt: nowMs
+        )
+
+        let p384Seed = Array(Keccak.sha3_512(Array("ElysiumX2/DNIS/P384Leaf/v2:".utf8) + hybridKeyPair.seed + Array(norm.utf8)).prefix(48))
+        let p384 = DnisEcdsaP384.generateKeyPair(seed: p384Seed)
+        let serialHex = DnisHex.encode(Array(DnisPrimitives.domainHash("ElysiumX2/DNIS/CertSerial/v2", [norm, String(nowMs), roleRecord?.recordDigestHex ?? ""]).prefix(16)))
+        let notBefore = nowMs - 60_000
+        let notAfter = nowMs + 90 * 86_400_000
+
+        var cert = DnisZkTlsCertificate(
+            version: roleRecord != nil ? 2 : 1,
+            certSerialHex: serialHex,
+            distributedId: norm,
+            icFingerprintHex: icHex,
+            swarmName: swarm.networkName,
+            pchGlobalHex: DnisHex.encode(dual.pchGlobal),
+            pchNameHex: DnisHex.encode(dual.pchName),
+            dualBindHex: DnisHex.encode(dual.dualBind),
+            notBefore: notBefore,
+            notAfter: notAfter,
+            ecdsaP384PublicKeyPem: p384.publicKeyPem,
+            hybridPublicKeyPem: hybridKeyPair.classicalPublicKeyPem,
+            hybridPqcPublicKeyHex: hybridKeyPair.pqcPublicKeyHex,
+            zkAcceptanceProof: proof,
+            ecdsaP384SignatureBase64: "",
+            hybridBindingSignature: DnisHybridSignature(suiteId: hybridKeyPair.suiteId, classicalSigBase64: "", pqcTranscriptTagHex: "", pqcPublicKeyHex: hybridKeyPair.pqcPublicKeyHex),
+            certFingerprintHex: "",
+            roleRecordDigestHex: roleRecord?.recordDigestHex,
+            containerRole: roleRecord?.role,
+            containerMode: roleRecord?.mode,
+            visibility: roleRecord?.visibility
+        )
+        let tbs = tbsDigest(cert)
+        cert.ecdsaP384SignatureBase64 = DnisEcdsaP384.sign(privateScalar: p384.privateScalar, message: tbs)
+        cert.hybridBindingSignature = DnisHybrid.sign(tbs, keyPair: hybridKeyPair)
+        cert.certFingerprintHex = DnisHex.encode(DnisPrimitives.domainHash("ElysiumX2/HighLevelZkTLS/Fingerprint/v2", [
+            DnisHex.encode(tbs), cert.ecdsaP384SignatureBase64, cert.hybridBindingSignature.classicalSigBase64
+        ]))
+        return (cert, header)
+    }
+}
+
+
+// MARK: - CONTRACT-v2 Amendment 2 (§1b) Signed Container Tombstone
+
+struct DnisContainerTombstone: Equatable {
+    static let schemaVersion = "elysiumx2-dnis-container-tombstone/1"
+
+    let schema: String
+    let nodeAddress: String
+    let role: String
+    let mode: String
+    let visibility: String
+    let deletedRoleDigestHex: String
+    let deletedSequence: Int
+    let genesisAnchor: String
+    let deletedAt: Int64
+    let challengeId: String
+    let nonceHex: String
+    let issuerClassicalPublicKeyPem: String
+    let issuerPqcPublicKeyHex: String
+    let signature: [String: Any]
+    let tombstoneDigestHex: String
+
+    static func == (lhs: DnisContainerTombstone, rhs: DnisContainerTombstone) -> Bool {
+        lhs.schema == rhs.schema && lhs.nodeAddress == rhs.nodeAddress && lhs.tombstoneDigestHex == rhs.tombstoneDigestHex
+    }
+
+    static func deleteChallengeTranscript(
+        challengeId: String,
+        nodeAddress: String,
+        roleRecordDigestHex: String,
+        nonceHex: String,
+        expiresAt: Int64
+    ) -> [UInt8] {
+        DnisPrimitives.domainHash("ElysiumX2/DNIS/ContainerDeleteChallenge/v1", [
+            challengeId, nodeAddress, roleRecordDigestHex.lowercased(), nonceHex.lowercased(), String(expiresAt)
+        ])
+    }
+
+    static func signingTranscript(
+        schema: String = schemaVersion,
+        nodeAddress: String,
+        role: String,
+        mode: String,
+        visibility: String,
+        deletedRoleDigestHex: String,
+        deletedSequence: Int,
+        genesisAnchor: String,
+        deletedAt: Int64,
+        challengeId: String,
+        nonceHex: String,
+        issuerClassicalPublicKeyPem: String,
+        issuerPqcPublicKeyHex: String
+    ) -> [UInt8] {
+        DnisPrimitives.domainHash("ElysiumX2/DNIS/ContainerTombstone/v1", [
+            schema, nodeAddress, role, mode, visibility,
+            deletedRoleDigestHex.lowercased(), String(deletedSequence),
+            genesisAnchor.lowercased(), String(deletedAt), challengeId, nonceHex.lowercased(),
+            DnisContainerRoleRecord.normalizePem(issuerClassicalPublicKeyPem),
+            issuerPqcPublicKeyHex.lowercased()
+        ])
+    }
+
+    static func computeDigestHex(signingTranscriptHex: String, classicalSigBase64: String, pqcSignatureHex: String) -> String {
+        DnisHex.encode(DnisPrimitives.domainHash("ElysiumX2/DNIS/ContainerTombstoneDigest/v1", [
+            signingTranscriptHex.lowercased(), classicalSigBase64, pqcSignatureHex.lowercased()
+        ]))
+    }
+
+    func toJson() -> [String: Any] {
+        [
+            "schema": schema,
+            "nodeAddress": nodeAddress,
+            "role": role,
+            "mode": mode,
+            "visibility": visibility,
+            "deletedRoleDigestHex": deletedRoleDigestHex,
+            "deletedSequence": deletedSequence,
+            "genesisAnchor": genesisAnchor,
+            "deletedAt": deletedAt,
+            "challengeId": challengeId,
+            "nonceHex": nonceHex,
+            "issuerClassicalPublicKeyPem": issuerClassicalPublicKeyPem,
+            "issuerPqcPublicKeyHex": issuerPqcPublicKeyHex,
+            "signature": signature,
+            "tombstoneDigestHex": tombstoneDigestHex
+        ]
+    }
+
+    init(
+        schema: String = DnisContainerTombstone.schemaVersion,
+        nodeAddress: String, role: String, mode: String, visibility: String,
+        deletedRoleDigestHex: String, deletedSequence: Int, genesisAnchor: String,
+        deletedAt: Int64, challengeId: String, nonceHex: String,
+        issuerClassicalPublicKeyPem: String, issuerPqcPublicKeyHex: String,
+        signature: [String: Any], tombstoneDigestHex: String
+    ) {
+        self.schema = schema; self.nodeAddress = nodeAddress; self.role = role; self.mode = mode
+        self.visibility = visibility; self.deletedRoleDigestHex = deletedRoleDigestHex
+        self.deletedSequence = deletedSequence; self.genesisAnchor = genesisAnchor
+        self.deletedAt = deletedAt; self.challengeId = challengeId; self.nonceHex = nonceHex
+        self.issuerClassicalPublicKeyPem = issuerClassicalPublicKeyPem
+        self.issuerPqcPublicKeyHex = issuerPqcPublicKeyHex
+        self.signature = signature; self.tombstoneDigestHex = tombstoneDigestHex
+    }
+
+    init?(json: [String: Any]) {
+        guard let schema = json["schema"] as? String,
+              let nodeAddress = json["nodeAddress"] as? String,
+              let role = json["role"] as? String,
+              let mode = json["mode"] as? String,
+              let visibility = json["visibility"] as? String,
+              let deletedRoleDigestHex = json["deletedRoleDigestHex"] as? String,
+              let deletedSequence = DnisJson.int64(json["deletedSequence"]),
+              let genesisAnchor = json["genesisAnchor"] as? String,
+              let deletedAt = DnisJson.int64(json["deletedAt"]),
+              let challengeId = json["challengeId"] as? String,
+              let nonceHex = json["nonceHex"] as? String,
+              let edPem = json["issuerClassicalPublicKeyPem"] as? String,
+              let pqcHex = json["issuerPqcPublicKeyHex"] as? String,
+              let sig = json["signature"] as? [String: Any],
+              let digest = json["tombstoneDigestHex"] as? String else { return nil }
+        self.init(
+            schema: schema, nodeAddress: nodeAddress, role: role, mode: mode, visibility: visibility,
+            deletedRoleDigestHex: deletedRoleDigestHex, deletedSequence: Int(deletedSequence),
+            genesisAnchor: genesisAnchor, deletedAt: deletedAt, challengeId: challengeId, nonceHex: nonceHex,
+            issuerClassicalPublicKeyPem: edPem, issuerPqcPublicKeyHex: pqcHex,
+            signature: sig, tombstoneDigestHex: digest
+        )
+    }
+
+    func verify(
+        expectedClassicalPubPem: String? = nil,
+        expectedPqcPubHex: String? = nil,
+        verifySigFn: (Data, [String: Any], String, String) -> Bool
+    ) -> Bool {
+        guard schema == Self.schemaVersion,
+              DnisAddress.normalizeDistributedId(nodeAddress) == nodeAddress,
+              !issuerClassicalPublicKeyPem.isEmpty,
+              !issuerPqcPublicKeyHex.isEmpty else { return false }
+        // Pin tombstone issuer keys to nodeAddress (and expected role-record issuer when provided)
+        guard GarlicPeerTransport.verifySiteIdentityBinding(
+            distributedId: nodeAddress,
+            classicalPublicKeyPem: issuerClassicalPublicKeyPem,
+            pqcPublicKeyHex: issuerPqcPublicKeyHex
+        ) else { return false }
+        if let expEd = expectedClassicalPubPem, !expEd.isEmpty, issuerClassicalPublicKeyPem != expEd { return false }
+        if let expPqc = expectedPqcPubHex, !expPqc.isEmpty, issuerPqcPublicKeyHex.lowercased() != expPqc.lowercased() { return false }
+        let transcript = Self.signingTranscript(
+            schema: schema, nodeAddress: nodeAddress, role: role, mode: mode, visibility: visibility,
+            deletedRoleDigestHex: deletedRoleDigestHex, deletedSequence: deletedSequence,
+            genesisAnchor: genesisAnchor, deletedAt: deletedAt, challengeId: challengeId, nonceHex: nonceHex,
+            issuerClassicalPublicKeyPem: issuerClassicalPublicKeyPem, issuerPqcPublicKeyHex: issuerPqcPublicKeyHex
+        )
+        guard verifySigFn(Data(transcript), signature, issuerClassicalPublicKeyPem, issuerPqcPublicKeyHex) else { return false }
+        let cSig = (signature["classicalSigBase64"] as? String) ?? ""
+        let pSig = (signature["pqcSignatureHex"] as? String) ?? ""
+        let expected = Self.computeDigestHex(signingTranscriptHex: DnisHex.encode(transcript), classicalSigBase64: cSig, pqcSignatureHex: pSig)
+        return DnisPrimitives.constantTimeEqualHex(expected, tombstoneDigestHex)
     }
 }

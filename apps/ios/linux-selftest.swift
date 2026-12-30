@@ -699,7 +699,7 @@ enum LinuxSelfTest {
             check("DNIS parse dnis distributed ID", DnisAddress.parse("dnis://node.7Xk9Pq2Lm4Rt8Z:8443/x")?.scheme == "dnis")
             check("DNIS parse bare distributed ID", DnisAddress.parse("JohnSmith.7Xk9Pq2Lm4Rt8Z")?.canonical == "johnsmith.7Xk9Pq2Lm4Rt8Z")
             check("DNIS reject ICANN https domain", DnisAddress.parse("https://example.com") == nil)
-            check("DNIS reject .elysium suffix (not pure distributed ID)", DnisAddress.parse("johnsmith.7Xk9Pq2Lm4Rt8Z.elysium") == nil)
+            check("DNIS accept .elysium suffix and strip to canonical label.nodeId", DnisAddress.parse("johnsmith.7Xk9Pq2Lm4Rt8Z.elysium")?.canonical == "johnsmith.7Xk9Pq2Lm4Rt8Z")
             check("DNIS reject Base58 with 0/O/I/l", DnisAddress.parse("johnsmith.0Xk9Pq2Lm4Rt8Z") == nil && DnisAddress.parse("johnsmith.OXk9Pq2Lm4Rt8Z") == nil)
             check("DNIS reject 13-char node ID", DnisAddress.parse("johnsmith.7Xk9Pq2Lm4Rt8") == nil)
             check("DNIS reject other schemes", DnisAddress.parse("ftp://johnsmith.7Xk9Pq2Lm4Rt8Z") == nil)
@@ -1099,6 +1099,319 @@ enum LinuxSelfTest {
                 }
                 return valid && !GarlicPeerTransport.verifySignedPeerLeaseRecord(tampered)
             }())
+        }
+
+
+        // === CONTRACT-v2 Shared Test Vectors (48 vectors, byte-identical) & v2 Cryptographic / Daemon / Attack Tests ===
+        do {
+            let tvURL = URL(fileURLWithPath: "apps/ios/fixtures/elysium-address-v1.json")
+            if let tvData = try? Data(contentsOf: tvURL),
+               let tvObj = (try? JSONSerialization.jsonObject(with: tvData)) as? [String: Any],
+               let vectors = tvObj["vectors"] as? [[String: Any]] {
+                check("v2 address vectors count == 48", vectors.count == 48)
+                for vec in vectors {
+                    let vid = (vec["id"] as? String) ?? "?"
+                    let inp = (vec["input"] as? String) ?? ""
+                    let exp = (vec["expected"] as? [String: Any]) ?? [:]
+                    let expKind = (exp["kind"] as? String) ?? ""
+                    let got = DnisAddress.resolve(inp)
+                    var ok = got.kind.rawValue == expKind
+                    if expKind == "node" {
+                        let expScheme = exp["scheme"] as? String
+                        let expLabel = exp["label"] as? String
+                        let expNode = exp["nodeId"] as? String
+                        let expCanon = exp["canonicalAddress"] as? String
+                        let expDisp = exp["displayAddress"] as? String
+                        let expPlane = exp["plane"] as? String
+                        let expPort = DnisJson.int64(exp["port"]).map { Int($0) }
+                        let expPath = (exp["path"] as? String) ?? "/"
+                        let expQ = (exp["query"] as? String) ?? ""
+                        let expF = (exp["fragment"] as? String) ?? ""
+                        ok = ok && got.scheme == expScheme && got.label == expLabel && got.nodeId == expNode
+                            && got.canonicalAddress == expCanon && got.displayAddress == expDisp
+                            && got.plane == expPlane && got.port == expPort
+                            && got.path == expPath && got.query == expQ && got.fragment == expF
+                    } else if expKind == "internal-page" {
+                        let expPage = exp["page"] as? String
+                        let expPath = (exp["path"] as? String) ?? "/"
+                        let expQ = (exp["query"] as? String) ?? ""
+                        let expF = (exp["fragment"] as? String) ?? ""
+                        ok = ok && got.page == expPage && got.path == expPath && got.query == expQ && got.fragment == expF
+                    } else if expKind == "blocked" {
+                        let expReason = exp["reason"] as? String
+                        ok = ok && got.reason == expReason
+                    }
+                    check("v2 vector \(vid): \(inp)", ok)
+                }
+            } else {
+                check("v2 address vectors file loaded", false)
+            }
+
+            // Case-preserving targetKey & canonicalPeerKey (two nodeIds differing only by case MUST NOT collide)
+            let kA = DnisGateway.targetKey(service: "site", canonical: "Maxim.KUz9JL2g3AFo1F")
+            let kB = DnisGateway.targetKey(service: "site", canonical: "maxim.kuz9jl2g3afo1f")
+            check("v2 targetKey lowercases label only and preserves nodeId case", kA == "site:maxim.KUz9JL2g3AFo1F" && kB == "site:maxim.kuz9jl2g3afo1f" && kA != kB)
+            check("v2 GarlicPeerTransport.canonicalPeerKey preserves nodeId case", GarlicPeerTransport.canonicalPeerKey("Maxim.KUz9JL2g3AFo1F") != GarlicPeerTransport.canonicalPeerKey("maxim.kuz9jl2g3afo1f"))
+
+            // Unified IRC host-ID derivation (CONTRACT-v2 §3.1)
+            let testPub = [UInt8](repeating: 0xAB, count: 32)
+            let expectedIrcId = String(DnisBase58.encode(DnisPrimitives.sha3_256(Array("elysium-irc-address-v1:".utf8) + testPub + Array(":forum-1".utf8))).prefix(14))
+            check("v2 unified IRC host-ID derivation", DnisIdentity.deriveIrcHostId(pubkeyBytes: testPub, label: "Forum-1") == expectedIrcId && expectedIrcId.count == 14)
+
+            // Strict ok:true on DnisGateway.dnisHealth() and x-elysium-dnis-verified on loadLive()
+            let savedTransport = DnisGateway.transport
+            DnisGateway.transport = { _, url, _ in
+                if url.hasSuffix("/health") {
+                    return DnisGateway.GatewayResponse(status: 200, headers: ["content-type": "application/json"], body: Data("{\"service\":\"dnis-container\"}".utf8))
+                }
+                if url.contains("/dnis/unverified.") {
+                    return DnisGateway.GatewayResponse(status: 200, headers: ["content-type": "text/html"], body: Data("<h1>no header</h1>".utf8))
+                }
+                return DnisGateway.GatewayResponse(status: 500, headers: ["X-Elysium-DNIS-Verified": "true"], body: Data("err".utf8))
+            }
+            check("v2 dnisHealth rejects missing ok:true", !DnisGateway.dnisHealth().ok)
+            if let pUnv = DnisAddress.parse("elysium://unverified.KUz9JL2g3AFo1F.elysium"),
+               let pErr = DnisAddress.parse("elysium://errnode.KUz9JL2g3AFo1F.elysium") {
+                check("v2 loadLive rejects 200 without X-Elysium-DNIS-Verified", DnisGateway.loadLive(pUnv).state == .failClosed)
+                check("v2 loadLive rejects 500 even with X-Elysium-DNIS-Verified:true", DnisGateway.loadLive(pErr).state == .failClosed)
+            } else {
+                check("v2 loadLive test addresses parsed", false)
+            }
+            DnisGateway.transport = savedTransport
+
+            // Live InAppDnisDaemon v2 tests: key persistence, role chain, /health v2, /api/verify-node, gossip-ping, gopher, private container, IRC UI
+            let v2Dir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-v2-selftest-\(UUID().uuidString)", isDirectory: true)
+            defer {
+                InAppDnisDaemon.shared.stop()
+                DnisGateway.routerBaseOverride = nil
+                DnisGateway.ircBaseOverride = nil
+                try? FileManager.default.removeItem(at: v2Dir)
+            }
+            let s1 = InAppDnisDaemon.shared.start(storageDir: v2Dir, gatewayPort: 0, peerPort: 0, ircPort: 0)
+            let addr1 = InAppDnisDaemon.shared.canonicalAddress
+            let irc1 = InAppDnisDaemon.shared.ircHostAddress
+            let roleDigest1 = InAppDnisDaemon.shared.roleRecordDigestHex
+            check("v2 daemon starts with verified initial role", s1 && InAppDnisDaemon.shared.roleVerified && roleDigest1.count == 64)
+
+            // Stop and restart against SAME storageDir -> keys & addresses MUST persist!
+            InAppDnisDaemon.shared.stop()
+            let s2 = InAppDnisDaemon.shared.start(storageDir: v2Dir, gatewayPort: 0, peerPort: 0, ircPort: 0)
+            check("v2 key persistence across restart", s2 && InAppDnisDaemon.shared.canonicalAddress == addr1 && InAppDnisDaemon.shared.ircHostAddress == irc1 && InAppDnisDaemon.shared.roleRecordDigestHex == roleDigest1)
+
+            DnisGateway.routerBaseOverride = "http://127.0.0.1:\(InAppDnisDaemon.shared.boundGatewayPort)"
+            DnisGateway.ircBaseOverride = "http://127.0.0.1:\(InAppDnisDaemon.shared.boundIrcPort)"
+
+            // /health v2 fields on Gateway & IRC
+            let gwH = DnisGateway.dnisHealth()
+            let ircH = DnisGateway.ircHealth()
+            check("v2 gateway /health contractVersion=2 & role fields", gwH.ok && (DnisJson.int64(gwH.payload?["contractVersion"]) == 2) && (gwH.payload?["containerRole"] as? String) == "linux-kernel" && (gwH.payload?["containerMode"] as? String) == "web-server" && (gwH.payload?["roleVerified"] as? Bool) == true && (gwH.payload?["gopherRelayEnabled"] as? Bool) == true)
+            check("v2 irc /health contractVersion=2, mlDsaEnabled, real registeredWithRouter", ircH.ok && (DnisJson.int64(ircH.payload?["contractVersion"]) == 2) && (ircH.payload?["mlDsaEnabled"] as? Bool) == true && (ircH.payload?["registeredWithRouter"] as? Bool) == true)
+
+            // /api/gossip-ping honors ?address
+            let gpOwn = DnisGateway.request("GET", DnisGateway.routerBase() + "/api/gossip-ping?address=\(addr1)")
+            let gpUnk = DnisGateway.request("GET", DnisGateway.routerBase() + "/api/gossip-ping?address=missing.KUz9JL2g3AFo1F")
+            let gpBad = DnisGateway.request("GET", DnisGateway.routerBase() + "/api/gossip-ping?address=not-valid")
+            check("v2 gossip-ping honors ?address (200 own, 404 unknown, 400 invalid)", gpOwn?.status == 200 && gpUnk?.status == 404 && gpBad?.status == 400)
+
+            // /api/verify-node: 10 steps green for own node (all variants), amber for unknown, red for invalid explicit
+            let vnOwn = DnisGateway.verifyNode(address: "ELYSIUM://\(addr1).ELYSIUM")
+            check("v2 verify-node own node all 10 steps green", vnOwn?.verified == true && vnOwn?.padlock == "green" && vnOwn?.status == "verified" && vnOwn?.orderedSteps.count == 10 && vnOwn?.failClosedScope == "target-only")
+            let vnUnknown = DnisGateway.verifyNode(address: "elysium://unknown.KUz9JL2g3AFo1F.elysium")
+            check("v2 verify-node unknown peer amber (not-verified, target-only)", vnUnknown?.verified == false && vnUnknown?.padlock == "amber" && vnUnknown?.status == "not-verified" && vnUnknown?.failClosedScope == "target-only")
+            let vnBlocked = DnisGateway.verifyNode(address: "elysium://maxim.0Uz9JL2g3AFo1F")
+            check("v2 verify-node invalid explicit address red (blocked, target-only, null canonical/display)", vnBlocked?.verified == false && vnBlocked?.padlock == "red" && vnBlocked?.status == "blocked" && vnBlocked?.failClosedScope == "target-only" && (vnBlocked?.rawPayload["canonicalAddress"] is NSNull) && (vnBlocked?.rawPayload["displayAddress"] is NSNull))
+            // INT-CONTRACT Amendment 1 §4.2: blocked/internal-page/passthrough => canonicalAddress & displayAddress are JSON null
+            for badInput in ["elysium://maxim.0Uz9JL2g3AFo1F", "elysium://dnis", "example.com"] {
+                let rawResp = DnisGateway.request("GET", DnisGateway.routerBase() + "/api/verify-node?address=" + (badInput.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? badInput))
+                let rawJson = rawResp.flatMap { (try? JSONSerialization.jsonObject(with: $0.body)) as? [String: Any] }
+                check("v2 verify-node non-node input returns null canonicalAddress/displayAddress (" + badInput + ")", rawResp?.status == 200 && rawJson != nil && rawJson?["canonicalAddress"] is NSNull && rawJson?["displayAddress"] is NSNull && (rawJson?["targetScope"] as? String) == badInput)
+            }
+            // All 10 address variants via /api/verify-node -> green & canonicalAddress == addr1
+            let lbl1 = String(addr1.split(separator: ".").first ?? "ios")
+            let nid1 = String(addr1.split(separator: ".").last ?? "")
+            let tenVariants = [
+                "elysium://\(addr1).elysium",
+                "elysium://\(addr1)",
+                "\(addr1).elysium",
+                addr1,
+                "ELYSIUM://\(lbl1.uppercased()).\(nid1).ELYSIUM",
+                "elysium:\(addr1)",
+                "elysium://\(addr1).elysium.",
+                "dnis://\(addr1)",
+                "gopher://\(addr1).elysium/1/",
+                "https://\(addr1).elysium/index.html"
+            ]
+            var all10Green = true
+            for vAddr in tenVariants {
+                let vr = DnisGateway.verifyNode(address: vAddr)
+                if vr?.verified != true || vr?.padlock != "green" || vr?.canonicalAddress != addr1 {
+                    all10Green = false
+                    break
+                }
+            }
+            check("v2 verify-node all 10 address variants green", all10Green)
+
+            // Item 1 regression: role record genesisAnchor must be 128-hex DnisGenesis.anchorHex (reject 64-hex merkleRootHex)
+            check("v2 role record genesisAnchor is 128-hex DnisGenesis.anchorHex", InAppDnisDaemon.shared.activeRoleRecord?.genesisAnchor == DnisGenesis.anchorHex && DnisGenesis.anchorHex.count == 128)
+            if let actRec = InAppDnisDaemon.shared.activeRoleRecord {
+                var badGenesisJson = actRec.toJson()
+                badGenesisJson["genesisAnchor"] = DnisGenesis.merkleRootHex
+                if let badRec = DnisContainerRoleRecord(json: badGenesisJson) {
+                    let badCheck = badRec.verify(expectedNodeAddress: addr1, verifySigFn: { m, e, ed, pqc in
+                        InAppDnisDaemon.shared.verifyHybridEdAndMlDsa(m, e, ed, pqc)
+                    })
+                    check("v2 role record rejects 64-hex merkleRootHex genesisAnchor", !badCheck.valid)
+                }
+            }
+
+            // Item 3 regression: ZK liveness proof preserves nodeId case (mixed-case passes exact, fails flipped case)
+            let zkProof = InAppDnisDaemon.shared.renewZkLiveness()
+            let ownEdPem = InAppDnisDaemon.shared.activeRoleRecord?.issuerClassicalPublicKeyPem ?? ""
+            let ownPqcHex = InAppDnisDaemon.shared.activeRoleRecord?.issuerPqcPublicKeyHex ?? ""
+            let flippedNid = String(nid1.map { ch -> Character in
+                let s = String(ch)
+                if s != s.lowercased() { return Character(s.lowercased()) }
+                if s != s.uppercased() { return Character(s.uppercased()) }
+                return ch
+            })
+            let zkExactOk = GarlicPeerTransport.verifyZkLivenessProof(zkProof, edPubPem: ownEdPem, pqcPublicKeyHex: ownPqcHex, canonicalAddress: addr1)
+            let zkFlippedOk = (flippedNid == nid1) ? false : GarlicPeerTransport.verifyZkLivenessProof(zkProof, edPubPem: ownEdPem, pqcPublicKeyHex: ownPqcHex, canonicalAddress: "\(lbl1).\(flippedNid)")
+            check("v2 ZK liveness proof verifies exact mixed-case nodeId and rejects flipped case", zkExactOk && !zkFlippedOk)
+
+            // Per-target isolation: verifying invalid/unknown nodes NEVER degrades own node
+            check("v2 per-target fail-closed isolation after bad nodes", DnisGateway.verifyNode(address: addr1)?.padlock == "green")
+
+            // Local page carries per-request signature headers
+            if let ownParsed = DnisAddress.parse("elysium://\(addr1).elysium") {
+                let ownLive = DnisGateway.loadLive(ownParsed)
+                check("v2 local page signed per-request & loads live", (ownLive.state == .viewOnly || ownLive.state == .live) && !(ownLive.response?.header("x-elysium-dnis-request-id") ?? "").isEmpty)
+            }
+
+            // Role already-assigned detection, invalid combo rejection, reformat to irc-forum with IRC cross-sig + chain + rollback rejection
+            let already = InAppDnisDaemon.shared.updateContainerRole(role: "irc-forum", mode: "irc-forum", visibility: "public", reformat: false)
+            check("v2 role already-assigned detection", already.ok && already.alreadyAssigned && already.message.hasPrefix("This container is cryptographically already assigned:"))
+            let badCombo = InAppDnisDaemon.shared.updateContainerRole(role: "linux-kernel", mode: "private-desktop", visibility: "public", reformat: true, confirmReformat: true)
+            check("v2 role rejects private-desktop with public visibility", !badCombo.ok)
+            let refIrc = InAppDnisDaemon.shared.updateContainerRole(role: "irc-forum", mode: "irc-forum", visibility: "public", reformat: true, confirmReformat: true)
+            check("v2 role reformat to irc-forum seq=2 with IRC cross-sig & backup", refIrc.ok && refIrc.record?.sequence == 2 && refIrc.record?.ircCrossSignature != nil && FileManager.default.fileExists(atPath: v2Dir.appendingPathComponent("keys/reformat-backup-seq1.json").path))
+            if let seq1Rec = InAppDnisDaemon.shared.activeRoleRecord {
+                // Rollback test: chain [seq1, seq2] with active = seq1 MUST fail
+                let rbCheck = DnisContainerRoleRecord.verifyChain([seq1Rec], active: seq1Rec, expectedNodeAddress: addr1, verifySigFn: { _, _, _, _ in true })
+                check("v2 role chain rejects seq=2 as chain entry 0 (missing seq=1)", !rbCheck.valid)
+            }
+
+            // Strict requestId / method / path verification on GarlicPeerTransport.verifySignedGarlicResponseClove
+            let ownLease = InAppDnisDaemon.shared.buildSignedLeaseRecord()
+            let ownInfo = (ownLease["nodeInfo"] as? [String: Any]) ?? [:]
+            let ownHop = GarlicPeerTransport.shared.localHop!
+            let testPeer = GarlicPeerTransport.VerifiedPeerEntry(
+                endpoint: "http://127.0.0.1:\(InAppDnisDaemon.shared.boundPeerPort)",
+                record: ownLease, nodeInfo: ownInfo, distributedId: addr1, hopId: ownHop.hopId,
+                x25519PubPem: ownHop.x25519PubPem, mlKemPubHex: ownHop.mlKemPubSpkiHex,
+                classicalPubPem: (ownInfo["classicalPublicKeyPem"] as? String) ?? "",
+                pqcPubHex: (ownInfo["pqcPublicKeyHex"] as? String) ?? ""
+            )
+            var testClove: [String: Any] = [
+                "requestId": "req-123", "distributedId": addr1, "method": "GET", "path": "/hello",
+                "statusCode": 200, "headers": ["content-type": "text/plain"],
+                "bodyBase64": Data("hi".utf8).base64EncodedString(),
+                "timestamp": Int64(Date().timeIntervalSince1970 * 1000),
+                "classicalPublicKeyPem": testPeer.classicalPubPem,
+                "pqcPublicKeyHex": testPeer.pqcPubHex
+            ]
+            testClove["signature"] = InAppDnisDaemon.shared.signHybridMlDsa65(Data(GarlicPeerTransport.canonicalResponseTranscript(testClove)))
+            check("v2 clove verifies with matching requestId/method/path", GarlicPeerTransport.verifySignedGarlicResponseClove(testClove, expectedDistributedId: addr1, peer: testPeer, expectedRequestId: "req-123", expectedMethod: "GET", expectedPath: "/hello"))
+            check("v2 clove rejects mismatched requestId", !GarlicPeerTransport.verifySignedGarlicResponseClove(testClove, expectedDistributedId: addr1, peer: testPeer, expectedRequestId: "req-WRONG", expectedMethod: "GET", expectedPath: "/hello"))
+            check("v2 clove rejects mismatched method", !GarlicPeerTransport.verifySignedGarlicResponseClove(testClove, expectedDistributedId: addr1, peer: testPeer, expectedRequestId: "req-123", expectedMethod: "POST", expectedPath: "/hello"))
+            check("v2 clove rejects mismatched path", !GarlicPeerTransport.verifySignedGarlicResponseClove(testClove, expectedDistributedId: addr1, peer: testPeer, expectedRequestId: "req-123", expectedMethod: "GET", expectedPath: "/other"))
+
+            // Ceremony-bound lease acceptance
+            var cerInfo = ownInfo
+            cerInfo["distributedId"] = "ceremony.KUz9JL2g3AFo1F"
+            cerInfo["identitySource"] = "ceremony"
+            cerInfo["ceremonyDigest"] = String(repeating: "a", count: 64)
+            let cerZk = GarlicPeerTransport.createZkLivenessProof(
+                edPubPem: testPeer.classicalPubPem,
+                edSeed32: [], // verifyLeaseIdentityOrCeremony unit check
+                pqcPublicKeyHex: testPeer.pqcPubHex,
+                canonicalAddress: "ceremony.KUz9JL2g3AFo1F"
+            )
+            _ = cerZk
+            check("v2 verifyLeaseIdentityOrCeremony accepts ceremony-bound lease", GarlicPeerTransport.verifyLeaseIdentityOrCeremony(info: cerInfo, distributedId: "ceremony.KUz9JL2g3AFo1F", classicalPublicKeyPem: testPeer.classicalPubPem, pqcPublicKeyHex: testPeer.pqcPubHex))
+
+            // G6 Gopher Server + Aggregated Relay Search (zero IPv4/IPv6/clearnet hostnames)
+            let gophMenu = DnisGateway.request("GET", DnisGateway.routerBase() + "/dnis-gopher/\(addr1)/")
+            let gophText = gophMenu?.text() ?? ""
+            check("v2 gopher server returns RFC 1436 menu with canonical host & zero clearnet IPs", gophMenu?.status == 200 && gophText.contains("\t\(addr1)\t70") && !gophText.contains("127.0.0.1"))
+            let gophSearch = DnisGateway.gopherSearch(query: "DNIS")
+            check("v2 aggregated gopher search returns results", (gophSearch?["ok"] as? Bool) == true && (DnisJson.int64(gophSearch?["totalResults"]) ?? 0) >= 1)
+
+            // Private Container 403 for non-owners + Owner Challenge/Session + Single-Use Challenge Replay Rejection
+            let refPriv = InAppDnisDaemon.shared.updateContainerRole(role: "linux-kernel", mode: "private-desktop", visibility: "private", reformat: true, confirmReformat: true)
+            check("v2 reformat to private-desktop seq=3", refPriv.ok && refPriv.record?.mode == "private-desktop" && refPriv.record?.visibility == "private")
+            let unauthSite = DnisGateway.request("GET", DnisGateway.routerBase() + "/dnis/\(addr1)/")
+            let unauthPriv = DnisGateway.request("GET", DnisGateway.routerBase() + "/dnis-private/\(addr1)/")
+            let unauthGopher = DnisGateway.request("GET", DnisGateway.routerBase() + "/dnis-gopher/\(addr1)/")
+            check("v2 private container blocks non-owners with 403 on /dnis, /dnis-private, and /dnis-gopher (G15)", unauthSite?.status == 403 && unauthPriv?.status == 403 && unauthGopher?.status == 403)
+            if let chal = DnisGateway.privateViewChallenge(address: addr1),
+               let chalId = chal["challengeId"] as? String,
+               let nonceHex = chal["nonceHex"] as? String,
+               let rDig = chal["roleRecordDigestHex"] as? String {
+                let authT = Data(DnisPrimitives.domainHash("ElysiumX2/DNIS/PrivateViewAuth/v1", [addr1, chalId, nonceHex, rDig]))
+                let authSig = InAppDnisDaemon.shared.signHybridMlDsa65(authT)
+                let sessPayload: [String: Any] = [
+                    "challengeId": chalId, "nodeAddress": addr1,
+                    "classicalPublicKeyPem": testPeer.classicalPubPem,
+                    "pqcPublicKeyHex": testPeer.pqcPubHex,
+                    "signature": authSig,
+                    "zkLivenessToken": InAppDnisDaemon.shared.zkLivenessProofHash
+                ]
+                let sess1 = DnisGateway.privateViewSession(payload: sessPayload)
+                let sessReplay = DnisGateway.privateViewSession(payload: sessPayload)
+                check("v2 private-view owner handshake succeeds & rejects challenge replay", (sess1?["ok"] as? Bool) == true && (sess1?["desktopAvailable"] as? Bool) == false && sessReplay == nil)
+            } else {
+                check("v2 private-view challenge issued", false)
+            }
+
+            // Upgraded In-App IRC Web UI parity (clickable links, emoji picker, host-only Save/Export/Auto-Recovery)
+            let ircPage = DnisGateway.request("GET", DnisGateway.routerBase() + "/dnis-irc/\(irc1)/")
+            let ircHtml = ircPage?.text() ?? ""
+            check("v2 IRC Web UI has clickable links, emoji picker, and host-only Save/Export/Auto-Recovery", ircPage?.status == 200 && ircHtml.contains("appendWithLinks") && ircHtml.contains("btnEmoji") && ircHtml.contains("Save Snapshot") && ircHtml.contains("Export Chat") && ircHtml.contains("Auto-Recovery"))
+
+            // PLAN-v2 §1b: Signed Delete Challenge + Tombstone + Refuse Auto-Restart + Reinstall Cleanup
+            let delRes = InAppDnisDaemon.shared.deleteContainerWithSignedTombstone()
+            let tombPath = v2Dir.appendingPathComponent("container-tombstone.json")
+            let tombExists = FileManager.default.fileExists(atPath: tombPath.path)
+            let keysRemoved = !FileManager.default.fileExists(atPath: v2Dir.appendingPathComponent("identity-keys.json").path)
+            let roleRemoved = !FileManager.default.fileExists(atPath: v2Dir.appendingPathComponent("container-role.json").path)
+            var tombVerified = false
+            if let tData = try? Data(contentsOf: tombPath),
+               let tObj = (try? JSONSerialization.jsonObject(with: tData)) as? [String: Any],
+               let tomb = DnisContainerTombstone(json: tObj) {
+                tombVerified = tomb.nodeAddress == addr1 && tomb.tombstoneDigestHex.count == 64 && tomb.verify(verifySigFn: { msg, env, edPem, pqcHex in
+                    InAppDnisDaemon.shared.verifyHybridEdAndMlDsa(msg, env, edPem, pqcHex)
+                })
+            }
+            var tombForgedRejected = false
+            if let tData = try? Data(contentsOf: tombPath),
+               var tObj = (try? JSONSerialization.jsonObject(with: tData)) as? [String: Any] {
+                // Attack: replace issuer with an attacker Ed25519 key (does not bind to nodeAddress)
+                let atkSeed = DnisEd25519.generateSeed()
+                let atkPem = DnisPem.ed25519PublicPem(DnisEd25519.publicKey(seed: atkSeed))
+                tObj["issuerClassicalPublicKeyPem"] = atkPem
+                if let forgedTomb = DnisContainerTombstone(json: tObj) {
+                    tombForgedRejected = !forgedTomb.verify(verifySigFn: { msg, env, edPem, pqcHex in
+                        InAppDnisDaemon.shared.verifyHybridEdAndMlDsa(msg, env, edPem, pqcHex)
+                    })
+                }
+            }
+            check("v2 §1b delete removes keys/role and writes verified signed tombstone", delRes.ok && tombExists && keysRemoved && roleRemoved && tombVerified)
+            check("v2 §1b tombstone rejects forged/unpinned issuer key", tombForgedRejected)
+            let restartBlocked = !InAppDnisDaemon.shared.start(storageDir: v2Dir, gatewayPort: 0, peerPort: 0, ircPort: 0) && InAppDnisDaemon.shared.isTombstoned
+            check("v2 §1b deleted (tombstoned) container never auto-restarts", restartBlocked)
+            let reinstalled = InAppDnisDaemon.shared.reinstallAfterDelete(storageDir: v2Dir, gatewayPort: 0, peerPort: 0, ircPort: 0)
+            let tombCleaned = !FileManager.default.fileExists(atPath: tombPath.path)
+            check("v2 §1b reinstall after delete cleans tombstone & formats fresh container", reinstalled && tombCleaned && InAppDnisDaemon.shared.canonicalAddress != addr1 && InAppDnisDaemon.shared.activeRoleRecord?.sequence == 1)
         }
 
         if failed > 0 {

@@ -22,8 +22,12 @@ struct SiteFaviconView: View {
     let lockTier: String
     let borderColor: Color
 
+    private var isDnisNode: Bool {
+        DnisAddress.normalizeDistributedId(host) != nil
+    }
+
     private var faviconURL: URL? {
-        guard !host.isEmpty, host != "elysium.local" else { return nil }
+        guard !host.isEmpty, host != "elysium.local", !isDnisNode else { return nil }
         return URL(string: "https://\(host)/favicon.ico")
     }
 
@@ -39,7 +43,14 @@ struct SiteFaviconView: View {
 
     var body: some View {
         Group {
-            if let url = faviconURL {
+            if isDnisNode {
+                ZStack {
+                    tierRing
+                    Image(systemName: lockTier == "green" ? "checkmark.shield.fill" : (lockTier == "red" ? "xmark.shield.fill" : "shield.lefthalf.filled"))
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.white)
+                }
+            } else if let url = faviconURL {
                 AsyncImage(url: url) { phase in
                     switch phase {
                     case .success(let img):
@@ -609,7 +620,7 @@ struct BrowserView: View {
         .background(bgColor.ignoresSafeArea())
         .preferredColorScheme(isDark ? .dark : .light)
         .sheet(isPresented: $vaultOpen) { VaultView(model: model) }
-        .sheet(isPresented: $lockOpen) { LockInspectionView(lock: model.lock, host: model.currentHost, developerMode: developerMode) }
+        .sheet(isPresented: $lockOpen) { LockInspectionView(lock: model.lock, host: model.currentHost, developerMode: developerMode, dnisVerification: model.dnisVerification) }
         .onAppear {
             model.darkMode = isDark
             model.resultsPerPage = [10, 25, 50, 100].contains(resultsPerPage) ? resultsPerPage : 50
@@ -665,7 +676,7 @@ struct BrowserView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.vertical, 10)
                 .padding(.horizontal, 12)
-                .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+                .frame(minHeight: 40, maxWidth: .infinity, alignment: .leading)
                 .background(elevatedColor)
                 .cornerRadius(8)
         }
@@ -715,6 +726,7 @@ struct LockInspectionView: View {
     let lock: LockInspection
     let host: String
     let developerMode: Bool
+    var dnisVerification: DnisGateway.NodeVerification? = nil
 
     private var tierColor: Color {
         switch lock.lock {
@@ -726,6 +738,16 @@ struct LockInspectionView: View {
     }
 
     private var plainEnglishSummary: String {
+        if lock.mode == "DNIS_ZK_TLS" {
+            switch lock.lock {
+            case "green":
+                return "Verified ElysiumX² DNIS node — all 10 per-node cryptographic checks and High-Level ZK-TLS passed."
+            case "red":
+                return "Blocked for this node only — cryptographic verification failed (no other node or site is affected)."
+            default:
+                return "ElysiumX² DNIS node not yet fully verified — missing peer proof or ZK-TLS settlement."
+            }
+        }
         switch lock.lock {
         case "green":
             return "Verified HTTPS connection with active ElysiumX² post-quantum & Certbot protection."
@@ -789,7 +811,43 @@ struct LockInspectionView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
+                if let dv = dnisVerification {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("ElysiumX² Node Verification").font(.headline)
+                        Text("Address: \(dv.displayAddress)")
+                            .font(.subheadline)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Status: \(dv.endUserStatusLabel)")
+                            .font(.subheadline).bold()
+                            .foregroundColor(dv.padlock == "green" ? Color(red: 0.12, green: 0.54, blue: 0.23) : (dv.padlock == "red" ? Color(red: 0.78, green: 0.16, blue: 0.16) : Color(red: 0.77, green: 0.48, blue: 0.0)))
+                        Text("Padlock: \(dv.padlock.uppercased()) · Scope: \(dv.failClosedScope)")
+                            .font(.footnote).foregroundColor(.secondary)
+                        if let r = dv.containerRole, let m = dv.containerMode {
+                            Text("Container Role/Mode: \(r) / \(m) (\(dv.visibility ?? "public"))")
+                                .font(.footnote).foregroundColor(.secondary)
+                        }
+                    }
+                }
+
                 if developerMode {
+                    if let dv = dnisVerification {
+                        Divider()
+                        Text("Developer Mode · 10-Step Per-Node Verification").font(.headline)
+                        ForEach(dv.orderedSteps, id: \.key) { st in
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(st.passed ? "PASS" : st.status.uppercased())
+                                    .font(.caption2).bold()
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(st.passed ? Color(red: 0.12, green: 0.54, blue: 0.23).opacity(0.2) : (st.status == "fail" || st.status == "blocked" ? Color.red.opacity(0.2) : Color.orange.opacity(0.2)))
+                                    .cornerRadius(4)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(st.key).font(.caption).bold()
+                                    Text(st.summary).font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                    }
                     Divider()
                     Text("Developer Cryptographic Diagnostics").font(.headline)
                     Group {
@@ -894,6 +952,7 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
     @Published var currentPage = 1
     @Published var isPrivateMode = false
     @Published var developerMode = false
+    @Published var dnisVerification: DnisGateway.NodeVerification? = nil
     @Published var currentHost = ""
     var onThemeChange: ((Bool) -> Void)?
     @Published var suggestions: [String] = []
@@ -1221,27 +1280,122 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
         let gen = searchGeneration
         isSearching = false
         isSearchView = false
-        omnibox = raw
-        pageURL = raw
-        guard let parsed = DnisAddress.parse(raw) else {
-            let rendered = DnisSiteRenderer.statusHtml(address: raw)
-            webView.loadHTMLString(page(rendered.title, rendered.body), baseURL: URL(string: "https://elysium.local/"))
+        let devMode = developerMode
+        let resolved = DnisAddress.resolve(raw)
+        guard resolved.kind == .node, let parsed = resolved.parsed else {
+            omnibox = raw
+            pageURL = raw
+            dnisVerification = DnisGateway.verifyNode(address: raw)
+            let reason = resolved.reason ?? "Invalid Elysium/DNIS node address (blocked for this node only)."
+            lock = LockInspection(
+                mode: "DNIS_ZK_TLS", lock: "red", fingerprint: "", tlsVersion: "Internal High-Level ZK-TLS",
+                layer: "DNIS Per-Target Fail-Closed", warning: reason, wrapperRepo: nil,
+                title: "Blocked for this node only", suite: nil, endToEnd: false
+            )
+            let body = "<div class='card'><h2>Blocked for this node only</h2><p>\(escape(reason))</p><p class='muted'>Per-target fail-closed: no other node or website is affected.</p></div>"
+            webView.loadHTMLString(page("Blocked · ElysiumX²", body), baseURL: URL(string: "https://elysium.local/"))
             return
         }
+        omnibox = parsed.fullDisplayUrl
+        pageURL = parsed.fullDisplayUrl
         currentHost = parsed.canonical
         refreshDnisLock(raw)
-        webView.loadHTMLString(page("DNIS · \(parsed.canonical)", "<div class='card'><p class='muted'>Loading live from 127.0.0.1:17777…</p></div>"), baseURL: URL(string: "https://elysium.local/"))
+        webView.loadHTMLString(page("DNIS · \(parsed.canonical)", "<div class='card'><p class='muted'>Verifying &amp; loading live from 127.0.0.1:17777…</p></div>"), baseURL: URL(string: "https://elysium.local/"))
         DispatchQueue.global(qos: .userInitiated).async {
-            let load = DnisGateway.loadLive(parsed)
+            // 1. Always run /api/verify-node first so padlock & role come from full 10-step verification
+            let verification = DnisGateway.verifyNode(address: raw)
+            // 2. Determine target plane & owner-auth for own private container
+            let isOwnNode = parsed.canonical == InAppDnisDaemon.shared.canonicalAddress
+            let isPrivate = (verification?.containerMode == "private-desktop" || verification?.visibility == "private")
+            var effectiveParsed = parsed
+            if parsed.plane == "auto" && verification?.containerMode == "irc-forum" {
+                effectiveParsed = DnisParsedAddress(
+                    raw: parsed.raw, canonical: parsed.canonical, label: parsed.label, nodeIdB58: parsed.nodeIdB58,
+                    scheme: "elysium-irc", pathAndRest: parsed.pathAndRest, explicitScheme: parsed.explicitScheme,
+                    displayAddress: parsed.displayAddress, plane: "irc", port: parsed.port,
+                    path: parsed.path, query: parsed.query, fragment: parsed.fragment
+                )
+            }
+
+            var load: DnisGateway.LiveLoad
+            if isOwnNode && isPrivate, let privLoad = self.loadOwnPrivateContainer(parsed: effectiveParsed) {
+                load = privLoad
+            } else {
+                load = DnisGateway.loadLive(effectiveParsed)
+            }
             let checks = load.state == .failClosed ? DnisGateway.routerChecks(canonical: parsed.canonical) : nil
-            let rendered = DnisSiteRenderer.renderLiveHtml(load: load, checks: checks)
+            let rendered = DnisSiteRenderer.renderLiveHtml(load: load, checks: checks, verification: verification, developerMode: devMode)
             let baseUrl = URL(string: load.gatewayUrl) ?? URL(string: "https://elysium.local/")
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.searchGeneration == gen else { return }
+                if let v = verification {
+                    self.dnisVerification = v
+                    let roleDesc = (v.containerRole != nil && v.containerMode != nil) ? "\(v.containerRole!)/\(v.containerMode!) (\(v.visibility ?? "public"))" : "unknown"
+                    var insp = LockInspection(
+                        mode: "DNIS_ZK_TLS",
+                        lock: v.padlock,
+                        fingerprint: (v.steps["padlock"]?.evidence["certFingerprint"] as? String) ?? "",
+                        tlsVersion: "Internal High-Level ZK-TLS",
+                        layer: "DNIS Per-Node Verification (\(v.endUserStatusLabel))",
+                        warning: v.padlock == "red" ? (v.steps["padlock"]?.summary ?? "Blocked for this node only") : nil,
+                        wrapperRepo: nil,
+                        title: v.displayAddress,
+                        suite: "Ed25519+ML-DSA-65 / ML-KEM-768+X25519",
+                        endToEnd: v.verified && v.padlock == "green"
+                    )
+                    insp.badge = "\(v.endUserStatusLabel) · \(roleDesc)"
+                    insp.reason = v.steps["padlock"]?.summary ?? v.endUserStatusLabel
+                    insp.genesis = DnisGenesis.verifyCanonical() ? "Dec 23, 2026 Genesis Anchor verified offline" : "Genesis Anchor mismatch"
+                    self.lock = insp
+                }
                 let html = rendered.isRawDocument ? rendered.html : self.page(rendered.title, rendered.html)
                 self.webView.loadHTMLString(html, baseURL: rendered.isRawDocument ? baseUrl : URL(string: "https://elysium.local/"))
             }
         }
+    }
+
+    private func loadOwnPrivateContainer(parsed: DnisParsedAddress) -> DnisGateway.LiveLoad? {
+        guard let chal = DnisGateway.privateViewChallenge(address: parsed.canonical),
+              let chalId = chal["challengeId"] as? String,
+              let nonceHex = chal["nonceHex"] as? String,
+              let roleDig = chal["roleRecordDigestHex"] as? String else { return nil }
+        let health = DnisGateway.dnisHealth()
+        let peerCard = (health.payload?["peerCard"] as? [String: Any])?["card"] as? [String: Any]
+        let edPem = (peerCard?["classicalPublicKeyPem"] as? String) ?? ""
+        let pqcHex = (peerCard?["pqcPublicKeyHex"] as? String) ?? ""
+        let zkToken = InAppDnisDaemon.shared.zkLivenessProofHash
+        let authTranscript = Data(DnisPrimitives.domainHash("ElysiumX2/DNIS/PrivateViewAuth/v1", [
+            parsed.canonical, chalId, nonceHex, roleDig
+        ]))
+        let sig = InAppDnisDaemon.shared.signHybridMlDsa65(authTranscript)
+        guard let sess = DnisGateway.privateViewSession(payload: [
+            "challengeId": chalId,
+            "nodeAddress": parsed.canonical,
+            "classicalPublicKeyPem": edPem,
+            "pqcPublicKeyHex": pqcHex,
+            "signature": sig,
+            "zkLivenessToken": zkToken
+        ]), let token = sess["sessionToken"] as? String else { return nil }
+        let urlStr = DnisGateway.routerBase() + "/dnis-private/\(parsed.canonical)/"
+        guard let url = URL(string: urlStr) else { return nil }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6.0)
+        req.httpMethod = "GET"
+        req.setValue(token, forHTTPHeaderField: "x-elysium-private-session")
+        final class RespBox: @unchecked Sendable { var resp: DnisGateway.GatewayResponse? }
+        let box = RespBox()
+        let sem = DispatchSemaphore(value: 0)
+        let session = URLSession(configuration: .ephemeral)
+        session.dataTask(with: req) { data, r, _ in
+            defer { sem.signal() }
+            guard let http = r as? HTTPURLResponse else { return }
+            var hdrs: [String: String] = [:]
+            for (k, v) in http.allHeaderFields { hdrs[String(describing: k)] = String(describing: v) }
+            box.resp = DnisGateway.GatewayResponse(status: http.statusCode, headers: hdrs, body: data ?? Data())
+        }.resume()
+        _ = sem.wait(timeout: .now() + 8.0)
+        session.invalidateAndCancel()
+        guard let resp = box.resp, (200...299).contains(resp.status) else { return nil }
+        return DnisGateway.LiveLoad(parsed: parsed, gatewayUrl: urlStr, response: resp, state: .live, reason: "Owner-authenticated private container view.")
     }
 
     private func refreshDnisLock(_ raw: String) {
@@ -2037,6 +2191,10 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
           .meta-bar { font-size:12px; color:var(--muted); padding:6px 2px 10px; border-bottom:1px solid var(--border); margin-bottom:10px; }
           .quick-links { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
           .quick-links a { background:var(--elevated); border:1px solid var(--border); color:var(--text); padding:5px 11px; border-radius:999px; font-size:12px; }
+          .dnis-btn-row { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0; }
+          .dnis-btn { display:inline-flex; align-items:center; justify-content:center; padding:8px 14px; border-radius:8px; background:var(--elevated); border:1px solid var(--border); color:var(--text); font-size:13px; font-weight:600; text-decoration:none; }
+          .dnis-btn.primary { background:#1f8a3b; border-color:#1f8a3b; color:#ffffff; }
+          .dnis-btn:hover { opacity:0.9; text-decoration:none; }
           .result { padding:11px 2px; border-bottom:1px solid var(--border); }
           .result-top { display:flex; align-items:center; gap:8px; margin-bottom:3px; flex-wrap:wrap; }
           .badge { display:inline-block; font-size:11px; font-weight:600; color:var(--accent); background:var(--elevated); border:1px solid var(--border); padding:1px 7px; border-radius:999px; }

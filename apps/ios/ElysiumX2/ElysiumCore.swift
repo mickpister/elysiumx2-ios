@@ -369,8 +369,28 @@ final class ElysiumCore {
             }
         }
 
-        // 2. Internal Elysium pages & RFC 1436 Gopher
-        if lower.hasPrefix("elysium://") { return .internalPage(input) }
+        // 2. Canonical CONTRACT-v2 §3 DNIS / Elysium / IRC / Gopher node address resolver
+        let dnisRes = DnisAddress.resolve(input)
+        switch dnisRes.kind {
+        case .node:
+            if let parsed = dnisRes.parsed {
+                if parsed.plane == "gopher" {
+                    return .gopher(input)
+                }
+                return .navigate(parsed.fullDisplayUrl, allowSearchFallback: false)
+            }
+        case .internalPage:
+            if let page = dnisRes.page {
+                let tail = (dnisRes.path == "/" && dnisRes.query.isEmpty && dnisRes.fragment.isEmpty)
+                    ? ""
+                    : (dnisRes.path + dnisRes.query + dnisRes.fragment)
+                return .internalPage("elysium://\(page)\(tail)")
+            }
+        case .blocked:
+            return .blocked(dnisRes.reason ?? "Invalid Elysium/DNIS node address (blocked for this target only)")
+        case .passthrough:
+            break
+        }
         if lower.hasPrefix("gopher://") { return .gopher(input) }
 
         // 3. Explicit https:// or http:// (with IDN/punycode normalization)
@@ -571,9 +591,12 @@ final class ElysiumCore {
         }
         guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased() else { return false }
         if blockedURLSchemes.contains(scheme) { return false }
-        // Additive DNIS schemes: allowed only when they carry a valid distributed network ID.
-        if scheme == "dnis" || scheme == "elysium-irc" { return DnisAddress.parse(trimmed) != nil }
-        return scheme == "https" || scheme == "http" || scheme == "gopher" || scheme == "elysium" || scheme == "elysiumhttps" || scheme == "elysiumhttp"
+        // Additive DNIS / Elysium schemes: enforce CONTRACT-v2 §3 canonical resolution (fail-closed on invalid explicit node addresses).
+        if scheme == "dnis" || scheme == "elysium-irc" || scheme == "elysium" {
+            let r = DnisAddress.resolve(trimmed)
+            return r.kind == .node || r.kind == .internalPage
+        }
+        return scheme == "https" || scheme == "http" || scheme == "gopher" || scheme == "elysiumhttps" || scheme == "elysiumhttp"
     }
 
     /// #4 Canonical URL normalization + #45 Hardened URL sanitizer + Anti-Metadata Redirect Unwrapper

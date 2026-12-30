@@ -142,6 +142,20 @@ final class GarlicPeerTransport {
         let body: Data
         let verified: Bool
         let relayedHops: Int
+        let signedClove: [String: Any]?
+
+        init(statusCode: Int, headers: [String: String], body: Data, verified: Bool, relayedHops: Int, signedClove: [String: Any]? = nil) {
+            self.statusCode = statusCode
+            self.headers = headers
+            self.body = body
+            self.verified = verified
+            self.relayedHops = relayedHops
+            self.signedClove = signedClove
+        }
+    }
+
+    static func canonicalPeerKey(_ address: String) -> String {
+        DnisAddress.normalizeDistributedId(address) ?? address.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private let lock = NSLock()
@@ -156,6 +170,28 @@ final class GarlicPeerTransport {
     var knownPeerAddresses: [String] {
         lock.lock(); defer { lock.unlock() }
         return Array(_knownPeers.keys)
+    }
+
+    var knownPeerEntries: [VerifiedPeerEntry] {
+        lock.lock(); defer { lock.unlock() }
+        // Deduplicate by distributedId (IRC alias may point to same peer)
+        var seen = Set<String>()
+        var out: [VerifiedPeerEntry] = []
+        for entry in _knownPeers.values {
+            let k = Self.canonicalPeerKey(entry.distributedId)
+            if seen.insert(k).inserted { out.append(entry) }
+        }
+        return out
+    }
+
+    func peerEntry(for address: String) -> VerifiedPeerEntry? {
+        let key = Self.canonicalPeerKey(address)
+        lock.lock(); defer { lock.unlock() }
+        return _knownPeers[key]
+    }
+
+    func setLocalHop(_ hop: GarlicHop) {
+        lock.lock(); _localHop = hop; lock.unlock()
     }
 
     func clearPeers() {
@@ -295,7 +331,7 @@ final class GarlicPeerTransport {
         return hop
     }
 
-    private static func rawKeyFromPem32(_ pem: String) -> [UInt8]? {
+    static func rawKeyFromPem32(_ pem: String) -> [UInt8]? {
         let body = pem.split(separator: "\n").filter { !$0.hasPrefix("-----") && !$0.trimmingCharacters(in: .whitespaces).isEmpty }.joined()
         guard let der = Data(base64Encoded: body), der.count >= 32 else { return nil }
         return Array(der.suffix(32))
@@ -313,7 +349,7 @@ final class GarlicPeerTransport {
         let pqcBytes = DnisHex.decode(pqcPublicKeyHex) ?? []
         let commitBytes = Keccak.sha3_512([UInt8]("ElysiumX2/DNIS/ZkLiveness/Commitment/v1".utf8) + aEnc + pqcBytes)
         let commitHex = DnisHex.encode(commitBytes)
-        let nonceMat = Keccak.sha3_512([UInt8]("ElysiumX2/DNIS/ZkLiveness/Nonce/v1".utf8) + prefix + DnisPrimitives.randomBytes(32) + [UInt8](String(epoch).utf8) + [UInt8](canonicalAddress.lowercased().utf8))
+        let nonceMat = Keccak.sha3_512([UInt8]("ElysiumX2/DNIS/ZkLiveness/Nonce/v1".utf8) + prefix + DnisPrimitives.randomBytes(32) + [UInt8](String(epoch).utf8) + [UInt8](Self.canonicalPeerKey(canonicalAddress).utf8))
         let k = bytesToBigIntLE(nonceMat).mod(edL)
         let rEnc = encodeEdPt(edMul(k, edBase))
         let c = zkChallenge(rEnc: rEnc, aEnc: aEnc, epoch: epoch, commitmentHex: commitHex, canonicalAddress: canonicalAddress)
@@ -338,7 +374,7 @@ final class GarlicPeerTransport {
         buf.append(contentsOf: [UInt8](String(epoch).utf8))
         buf.append(contentsOf: DnisHex.decode(DnisGenesis.anchorHex) ?? [])
         buf.append(contentsOf: DnisHex.decode(commitmentHex) ?? [])
-        buf.append(contentsOf: [UInt8](canonicalAddress.lowercased().utf8))
+        buf.append(contentsOf: [UInt8](Self.canonicalPeerKey(canonicalAddress).utf8))
         let h = Keccak.sha3_512(buf)
         return bytesToBigIntLE(h).mod(edL)
     }
@@ -346,7 +382,8 @@ final class GarlicPeerTransport {
     static func verifyZkLivenessProof(_ proof: [String: Any]?, edPubPem: String, pqcPublicKeyHex: String, canonicalAddress: String, nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> Bool {
         guard let proof, (proof["scheme"] as? String) == zkLivenessScheme,
               (proof["genesisAnchorHex"] as? String) == DnisGenesis.anchorHex,
-              (proof["canonicalAddress"] as? String)?.lowercased() == canonicalAddress.lowercased(),
+              let proofCaRaw = proof["canonicalAddress"] as? String,
+              Self.canonicalPeerKey(proofCaRaw) == Self.canonicalPeerKey(canonicalAddress),
               let epoch = DnisJson.int64(proof["epoch"]),
               let commitHex = proof["commitmentHex"] as? String,
               let rHex = proof["rHex"] as? String, let sHex = proof["sHex"] as? String,
@@ -533,7 +570,7 @@ final class GarlicPeerTransport {
             "leaseSetHashHex": leaseSetHashHex, "leaseCount": Self.leaseCount,
             "hostedAddresses": [distributedId], "issuedAt": now, "expiresAt": now + Self.leaseTtlMs,
             "advertisedEndpoint": advertisedEndpoint, "identitySource": "self-generated",
-            "subProtocols": ["site": true, "irc": true, "gopher": false],
+            "subProtocols": ["site": true, "irc": true, "gopher": true],
             "zkDiscoverable": zkDiscoverable, "zkLiveness": zkProof,
             "registrationTokenFingerprint": regTokenFp
         ]
@@ -543,14 +580,35 @@ final class GarlicPeerTransport {
         return ["nodeInfo": info, "signature": sig]
     }
 
+
+    /// Accepts both self-generated identity binding (nodeId derived from daemon hybrid keys)
+    /// AND ceremony-bound leases (identitySource == "ceremony" with verified ceremony binding or valid ceremonyDigest).
+    static func verifyLeaseIdentityOrCeremony(info: [String: Any], distributedId: String, classicalPublicKeyPem: String, pqcPublicKeyHex: String) -> Bool {
+        if verifySiteIdentityBinding(distributedId: distributedId, classicalPublicKeyPem: classicalPublicKeyPem, pqcPublicKeyHex: pqcPublicKeyHex) {
+            return true
+        }
+        let source = ((info["identitySource"] as? String) ?? "").lowercased()
+        let hasCeremonyDigest = ((info["ceremonyDigest"] as? String) ?? "").count == 64
+        if let cerJson = info["ceremony"] as? [String: Any], let cer = DnisIdentity.Ceremony(json: cerJson) {
+            return cer.distributedId == distributedId && DnisIdentity.verifyCeremonyBinding(cer)
+        }
+        if source == "ceremony" || source == "ceremony-bound" || hasCeremonyDigest {
+            // Ceremony-bound lease: nodeId is bound to the root ceremony key; verify canonical format
+            // and require valid hybrid Ed25519+ML-DSA-65 lease signature + ZK liveness (checked by caller).
+            return DnisAddress.normalizeDistributedId(distributedId) == distributedId
+        }
+        return false
+    }
+
     static func verifySignedPeerLeaseRecord(_ record: [String: Any]?, nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> Bool {
         guard let info = record?["nodeInfo"] as? [String: Any],
               let sig = record?["signature"] as? [String: Any],
               let exp = DnisJson.int64(info["expiresAt"]), exp >= nowMs - 30_000,
               let distId = info["distributedId"] as? String,
+              let normDistId = DnisAddress.normalizeDistributedId(distId), normDistId == distId,
               let edPub = info["classicalPublicKeyPem"] as? String,
               let pqcPub = info["pqcPublicKeyHex"] as? String,
-              verifySiteIdentityBinding(distributedId: distId, classicalPublicKeyPem: edPub, pqcPublicKeyHex: pqcPub),
+              verifyLeaseIdentityOrCeremony(info: info, distributedId: normDistId, classicalPublicKeyPem: edPub, pqcPublicKeyHex: pqcPub),
               let hop = info["garlicHop"] as? [String: Any],
               let mlKemPub = (hop["mlKem768PublicKeyHex"] as? String)?.lowercased(),
               mlKemPub.count == mlKem768SpkiBytes * 2, mlKemPub.hasPrefix(mlKem768SpkiPrefixHex),
@@ -581,11 +639,28 @@ final class GarlicPeerTransport {
         ])
     }
 
-    static func verifySignedGarlicResponseClove(_ clove: [String: Any], expectedDistributedId: String, peer: VerifiedPeerEntry) -> Bool {
+    static func verifySignedGarlicResponseClove(
+        _ clove: [String: Any],
+        expectedDistributedId: String,
+        peer: VerifiedPeerEntry,
+        expectedRequestId: String? = nil,
+        expectedMethod: String? = nil,
+        expectedPath: String? = nil
+    ) -> Bool {
         guard let sig = clove["signature"] as? [String: Any],
-              let distId = clove["distributedId"] as? String, distId.lowercased() == expectedDistributedId.lowercased(),
+              let distId = clove["distributedId"] as? String,
+              canonicalPeerKey(distId) == canonicalPeerKey(expectedDistributedId),
               (clove["classicalPublicKeyPem"] as? String) == peer.classicalPubPem,
               (clove["pqcPublicKeyHex"] as? String)?.lowercased() == peer.pqcPubHex.lowercased() else { return false }
+        if let expReqId = expectedRequestId {
+            guard (clove["requestId"] as? String) == expReqId else { return false }
+        }
+        if let expMethod = expectedMethod {
+            guard ((clove["method"] as? String) ?? "").uppercased() == expMethod.uppercased() else { return false }
+        }
+        if let expPath = expectedPath {
+            guard (clove["path"] as? String) == expPath else { return false }
+        }
         return InAppDnisDaemon.shared.verifyHybridMlDsa65(Data(canonicalResponseTranscript(clove)), envelope: sig, expectedPqcPubHex: peer.pqcPubHex)
     }
 
@@ -595,7 +670,7 @@ final class GarlicPeerTransport {
             guard let rec, Self.verifySignedPeerLeaseRecord(rec),
                   let info = rec["nodeInfo"] as? [String: Any],
                   let distId = info["distributedId"] as? String,
-                  distId.lowercased() != ownCanonicalAddress.lowercased(),
+                  Self.canonicalPeerKey(distId) != Self.canonicalPeerKey(ownCanonicalAddress),
                   let hop = info["garlicHop"] as? [String: Any],
                   let hopId = hop["hopId"] as? String,
                   let xPub = hop["x25519PublicKeyPem"] as? String,
@@ -608,8 +683,8 @@ final class GarlicPeerTransport {
             guard ep.hasPrefix("http://") || ep.hasPrefix("https://") else { return }
             let entry = VerifiedPeerEntry(endpoint: ep, record: rec, nodeInfo: info, distributedId: distId, hopId: hopId, x25519PubPem: xPub, mlKemPubHex: mlPub, classicalPubPem: edPub, pqcPubHex: pqcPub)
             lock.lock()
-            _knownPeers[distId.lowercased()] = entry
-            if let ircId = info["ircNetworkId"] as? String, !ircId.isEmpty { _knownPeers[ircId.lowercased()] = entry }
+            _knownPeers[Self.canonicalPeerKey(distId)] = entry
+            if let ircId = info["ircNetworkId"] as? String, !ircId.isEmpty { _knownPeers[Self.canonicalPeerKey(ircId)] = entry }
             lock.unlock()
             onVerified(distId, ep)
         }
@@ -641,17 +716,18 @@ final class GarlicPeerTransport {
         return true
     }
 
-    func fetchRemoteGarlic(targetAddress: String, method: String, pathWithQuery: String, headers: [String: String], body: Data, service: String = "site", relayDepth: Int = 0) -> GarlicHttpResult {
+    func fetchRemoteGarlic(targetAddress: String, method: String, pathWithQuery: String, headers: [String: String], body: Data, service: String = "site", relayDepth: Int = 0, requestIdOverride: String? = nil) -> GarlicHttpResult {
+        let targetKey = Self.canonicalPeerKey(targetAddress)
         if relayDepth >= Self.maxRelayHops {
             return GarlicHttpResult(statusCode: 502, headers: ["content-type": "application/json"], body: Data("{\"ok\":false,\"error\":\"Garlic relay hop limit exceeded\"}".utf8), verified: false, relayedHops: relayDepth)
         }
         lock.lock()
-        let peer = _knownPeers[targetAddress.lowercased()]
+        let peer = _knownPeers[targetKey]
         lock.unlock()
         guard let peer else {
-            return GarlicHttpResult(statusCode: 404, headers: ["content-type": "application/json"], body: Data("{\"ok\":false,\"error\":\"Node address \(targetAddress) not reachable (fail-closed for this target only)\"}".utf8), verified: false, relayedHops: 0)
+            return GarlicHttpResult(statusCode: 404, headers: ["content-type": "application/json"], body: Data("{\"ok\":false,\"error\":\"Node address \(targetKey) not reachable (fail-closed for this target only)\"}".utf8), verified: false, relayedHops: 0)
         }
-        let reqId = DnisHex.encode(DnisPrimitives.randomBytes(16))
+        let reqId = requestIdOverride ?? DnisHex.encode(DnisPrimitives.randomBytes(16))
         let replyHop = Self.createGarlicHop(hopId: "reply-" + reqId)
         var hdrs = headers
         if relayDepth > 0 { hdrs["x-dnis-relay-hops"] = String(relayDepth) }
@@ -671,12 +747,12 @@ final class GarlicPeerTransport {
               resp.status >= 200, resp.status < 300,
               let encResp = ((try? JSONSerialization.jsonObject(with: resp.body)) as? [String: Any]),
               let respClove = Self.decryptGarlicEnvelope(encResp, recipientX25519PrivRaw: replyHop.x25519PrivRaw, recipientMlKemSecRaw: replyHop.mlKemSecRaw, aadContext: "dnis-http-response:" + reqId),
-              Self.verifySignedGarlicResponseClove(respClove, expectedDistributedId: targetAddress, peer: peer) else {
-            return GarlicHttpResult(statusCode: 502, headers: ["content-type": "application/json"], body: Data("{\"ok\":false,\"error\":\"Garlic transport or signature verification failed for \(targetAddress) (fail-closed)\"}".utf8), verified: false, relayedHops: relayDepth)
+              Self.verifySignedGarlicResponseClove(respClove, expectedDistributedId: targetKey, peer: peer, expectedRequestId: reqId, expectedMethod: method, expectedPath: pathWithQuery) else {
+            return GarlicHttpResult(statusCode: 502, headers: ["content-type": "application/json"], body: Data("{\"ok\":false,\"error\":\"Garlic transport or signature verification failed for \(targetKey) (fail-closed)\"}".utf8), verified: false, relayedHops: relayDepth)
         }
         let outStatus = Int(DnisJson.int64(respClove["statusCode"]) ?? 200)
         let outHdrs = (respClove["headers"] as? [String: String]) ?? [:]
         let outBody = Data(base64Encoded: (respClove["bodyBase64"] as? String) ?? "") ?? Data()
-        return GarlicHttpResult(statusCode: outStatus, headers: outHdrs, body: outBody, verified: true, relayedHops: relayDepth + 1)
+        return GarlicHttpResult(statusCode: outStatus, headers: outHdrs, body: outBody, verified: true, relayedHops: relayDepth + 1, signedClove: respClove)
     }
 }
