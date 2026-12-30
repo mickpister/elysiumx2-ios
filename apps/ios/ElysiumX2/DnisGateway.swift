@@ -317,7 +317,7 @@ enum IrcWizard {
         apk add --no-cache curl git nodejs npm busybox >/dev/null 2>&1 || true
         TMP_SCRIPT="$(mktemp)"
         curl -fsSL "\(installScriptRawUrl)" -o "$TMP_SCRIPT"
-        sh "$TMP_SCRIPT" --label "$LABEL" --port "$PORT" --router-url "$ROUTER_URL" --data-dir "$CONTAINER_ROOT/data" --keys-dir "$CONTAINER_ROOT/keys"
+        sh "$TMP_SCRIPT" --label "$LABEL" --port "$PORT" --router-url "$ROUTER_URL" --data-dir "$CONTAINER_ROOT/busybox-root" --keys-dir "$CONTAINER_ROOT/keys"
         rm -f "$TMP_SCRIPT"
         curl -fsS -X POST "$ROUTER_URL/api/register-service" -H 'content-type: application/json' \
           -d "{\"service\":\"irc\",\"endpoint\":\"http://127.0.0.1:$PORT\",\"protocol\":\"elysium-irc\"}" >/dev/null 2>&1 || true
