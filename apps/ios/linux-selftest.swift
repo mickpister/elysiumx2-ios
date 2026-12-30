@@ -1412,6 +1412,89 @@ enum LinuxSelfTest {
             let reinstalled = InAppDnisDaemon.shared.reinstallAfterDelete(storageDir: v2Dir, gatewayPort: 0, peerPort: 0, ircPort: 0)
             let tombCleaned = !FileManager.default.fileExists(atPath: tombPath.path)
             check("v2 §1b reinstall after delete cleans tombstone & formats fresh container", reinstalled && tombCleaned && InAppDnisDaemon.shared.canonicalAddress != addr1 && InAppDnisDaemon.shared.activeRoleRecord?.sequence == 1)
+
+            // CONTRACT-v2 Amendment 3: signed epoch-header vectors + attack cases
+            let epochVecURL = URL(fileURLWithPath: "test-vectors/elysium-epoch-header-v1.json")
+            if let epochData = try? Data(contentsOf: epochVecURL),
+               let epochObj = (try? JSONSerialization.jsonObject(with: epochData)) as? [String: Any],
+               let valid = epochObj["valid"] as? [String: Any],
+               let e1j = valid["epoch1"] as? [String: Any],
+               let e2j = valid["epoch2"] as? [String: Any],
+               let proofJ = valid["epoch1Proof"] as? [String: Any],
+               let e1 = DnisSignedEpochHeader(json: e1j),
+               let e2 = DnisSignedEpochHeader(json: e2j),
+               let proof = DnisZkAcceptanceProof(json: proofJ),
+               let pinned = epochObj["pinnedIssuer"] as? [String: Any],
+               let pinPem = pinned["classicalPublicKeyPem"] as? String,
+               let pinPqc = pinned["pqcPublicKeyHex"] as? String,
+               let issuer = epochObj["issuerDistributedId"] as? String,
+               let genesisLeaf = epochObj["genesisLeaf0Hex"] as? String,
+               let refNow = DnisJson.int64(epochObj["referenceNowMs"]) {
+                let t1 = DnisHex.encode(e1.signingTranscriptBytes())
+                check("amendment3 epoch1 transcript matches shared vector", t1 == (valid["epoch1TranscriptHex"] as? String))
+                let t2 = DnisHex.encode(e2.signingTranscriptBytes())
+                check("amendment3 epoch2 transcript matches shared vector", t2 == (valid["epoch2TranscriptHex"] as? String))
+                let v1 = DnisSignedEpochHeader.verify(e1, issuerDistributedId: issuer, genesisLeaf0Hex: genesisLeaf, issuerClassicalPublicKeyPem: pinPem, issuerPqcPublicKeyHex: pinPqc, nowMs: refNow)
+                check("amendment3 valid epoch1 accepted", v1.valid && v1.code == "accepted")
+                let v2 = DnisSignedEpochHeader.verify(e2, issuerDistributedId: issuer, genesisLeaf0Hex: genesisLeaf, issuerClassicalPublicKeyPem: pinPem, issuerPqcPublicKeyHex: pinPqc, prevHeader: e1, nowMs: refNow)
+                check("amendment3 valid epoch2 chain accepted", v2.valid && v2.code == "accepted")
+                let proofOk = DnisSignedEpochHeader.verifyZkAcceptanceProofAgainstSignedHeader(proof, header: e1)
+                check("amendment3 epoch1 ZK acceptance proof settles against signed header", proofOk.valid)
+                var wrongRoot = e1
+                wrongRoot.stateRootHex = String(repeating: "ab", count: 32)
+                check("amendment3 proof rejects header with different state root", !DnisSignedEpochHeader.verifyZkAcceptanceProofAgainstSignedHeader(proof, header: wrongRoot).valid)
+
+                let attacks = (epochObj["attacks"] as? [String: Any]) ?? [:]
+                func attackHeader(_ name: String) -> DnisSignedEpochHeader? {
+                    guard let a = attacks[name] as? [String: Any], let h = a["header"] as? [String: Any] else { return nil }
+                    return DnisSignedEpochHeader(json: h)
+                }
+                if let forged = attackHeader("forgedWrongIssuer") {
+                    let r = DnisSignedEpochHeader.verify(forged, issuerDistributedId: issuer, genesisLeaf0Hex: genesisLeaf, issuerClassicalPublicKeyPem: pinPem, issuerPqcPublicKeyHex: pinPqc, nowMs: refNow)
+                    check("amendment3 attack forgedWrongIssuer -> invalid-issuer", !r.valid && r.code == "invalid-issuer")
+                } else { check("amendment3 attack forgedWrongIssuer present", false) }
+                if let wrongG = attackHeader("wrongGenesis") {
+                    let r = DnisSignedEpochHeader.verify(wrongG, issuerDistributedId: issuer, genesisLeaf0Hex: genesisLeaf, issuerClassicalPublicKeyPem: pinPem, issuerPqcPublicKeyHex: pinPqc, nowMs: refNow)
+                    check("amendment3 attack wrongGenesis -> invalid-genesis", !r.valid && r.code == "invalid-genesis")
+                } else { check("amendment3 attack wrongGenesis present", false) }
+                if let stale = attackHeader("staleHeader") {
+                    let r = DnisSignedEpochHeader.verify(stale, issuerDistributedId: issuer, genesisLeaf0Hex: genesisLeaf, issuerClassicalPublicKeyPem: pinPem, issuerPqcPublicKeyHex: pinPqc, nowMs: refNow)
+                    check("amendment3 attack staleHeader -> invalid-timestamp", !r.valid && r.code == "invalid-timestamp")
+                } else { check("amendment3 attack staleHeader present", false) }
+
+                let storeDir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-epoch-store-\(UUID().uuidString)", isDirectory: true)
+                try? FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
+                let store = DnisPeerEpochHeaderStore(genesisLeaf0Hex: genesisLeaf, stateDir: storeDir)
+                let acc1 = store.ingest(e1, issuerDistributedId: issuer, issuerClassicalPublicKeyPem: pinPem, issuerPqcPublicKeyHex: pinPqc, nowMs: refNow)
+                check("amendment3 store accepts epoch1", acc1.valid && acc1.code == "accepted")
+                let acc2 = store.ingest(e2, issuerDistributedId: issuer, issuerClassicalPublicKeyPem: pinPem, issuerPqcPublicKeyHex: pinPqc, nowMs: refNow)
+                check("amendment3 store accepts epoch2 chained", acc2.valid && acc2.code == "accepted")
+                if let replay = attackHeader("replayEpoch1") {
+                    let rr = store.ingest(replay, issuerDistributedId: issuer, issuerClassicalPublicKeyPem: pinPem, issuerPqcPublicKeyHex: pinPqc, nowMs: refNow)
+                    check("amendment3 attack replayEpoch1 -> replay", !rr.valid && rr.code == "replay")
+                } else { check("amendment3 attack replayEpoch1 present", false) }
+                let other = "otherpeer.KUz9JL2g3AFo1F"
+                if let fork = attackHeader("forkEpoch1") {
+                    let fr = store.ingest(fork, issuerDistributedId: issuer, issuerClassicalPublicKeyPem: pinPem, issuerPqcPublicKeyHex: pinPqc, nowMs: refNow)
+                    check("amendment3 attack forkEpoch1 -> fork-frozen", !fr.valid && fr.code == "fork-frozen")
+                    check("amendment3 fork freezes only the equivocating peer", store.isPeerFrozen(issuer).frozen && !store.isPeerFrozen(other).frozen)
+                    check("amendment3 frozen peer header is withheld", store.getHeader(issuer, epochNumber: 1) == nil)
+                } else { check("amendment3 attack forkEpoch1 present", false) }
+                let reloaded = DnisPeerEpochHeaderStore(genesisLeaf0Hex: genesisLeaf, stateDir: storeDir)
+                check("amendment3 fork-freeze persists across restart", reloaded.isPeerFrozen(issuer).frozen && !reloaded.isPeerFrozen(other).frozen)
+                let mode = (try? FileManager.default.attributesOfItem(atPath: storeDir.appendingPathComponent("epoch-headers.json").path)[.posixPermissions] as? NSNumber)?.intValue ?? 0
+                check("amendment3 epoch-headers.json persisted with mode 0600", mode & 0o777 == 0o600)
+                try? FileManager.default.removeItem(at: storeDir)
+
+                let localSigned = InAppDnisDaemon.shared.localSignedEpochHeader
+                check("amendment3 local daemon publishes a signed epoch header", localSigned != nil && localSigned?.genesisLeaf0Hex.lowercased() == DnisGenesis.merkleRootHex.lowercased())
+                if let localSigned {
+                    let lv = DnisSignedEpochHeader.verify(localSigned, issuerDistributedId: localSigned.issuerDistributedId, genesisLeaf0Hex: DnisGenesis.merkleRootHex, issuerClassicalPublicKeyPem: localSigned.issuerClassicalPublicKeyPem, issuerPqcPublicKeyHex: localSigned.issuerPqcPublicKeyHex)
+                    check("amendment3 local signed epoch header verifies with contract transcript", lv.valid)
+                }
+            } else {
+                check("amendment3 epoch-header vector file loaded", false)
+            }
         }
 
         if failed > 0 {

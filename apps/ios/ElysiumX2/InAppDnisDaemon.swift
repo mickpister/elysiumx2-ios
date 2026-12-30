@@ -75,6 +75,8 @@ final class InAppDnisDaemon {
     // CONTRACT-v2 §4.3 Local ZK-TLS cert + settled epoch header
     private(set) var localZkTlsCert: DnisZkTlsCertificate? = nil
     private(set) var localEpochHeader: DnisEpochHeader? = nil
+    private var epochStore: DnisPeerEpochHeaderStore?
+    private(set) var localSignedEpochHeader: DnisSignedEpochHeader? = nil
 
     // CONTRACT-v2 §6 Private Container owner-auth challenges (single-use, 60s) & sessions (15m)
     private struct PrivateChallenge {
@@ -179,6 +181,7 @@ final class InAppDnisDaemon {
             return false
         }
         isTombstoned = false
+        epochStore = DnisPeerEpochHeaderStore(stateDir: targetDir)
         initIdentityLocked(storageDir: targetDir)
         loadDiscoverabilityLocked(storageDir: targetDir)
         renewZkLivenessLocked()
@@ -579,6 +582,105 @@ final class InAppDnisDaemon {
         }
     }
 
+    /// CONTRACT-v2 Amendment 3: sign the local settled epoch header with the node hybrid key and persist it.
+    private func publishLocalSignedEpochHeaderLocked(_ header: DnisEpochHeader) {
+        let issuer = DnisAddress.normalizeDistributedId(canonicalAddress) ?? canonicalAddress
+        let pem = DnisSignedEpochHeader.normalizePemLf(classicalPubPem)
+        let pqc = mlDsaPubSpkiHex.lowercased()
+        let transcript = DnisSignedEpochHeader.signingTranscript(
+            schema: DnisSignedEpochHeader.schemaVersion,
+            issuerDistributedId: issuer,
+            epochNumber: header.epochNumber,
+            genesisLeaf0Hex: header.genesisLeaf0Hex,
+            prevEpochRootHex: header.prevEpochRootHex,
+            stateRootHex: header.stateRootHex,
+            recursiveAccumulatorHex: header.recursiveAccumulatorHex,
+            operationCount: header.operationCount,
+            settledAt: header.settledAt,
+            issuerClassicalPublicKeyPem: pem,
+            issuerPqcPublicKeyHex: pqc
+        )
+        let sig = signHybridMlDsa65Locked(Data(transcript))
+        let cSig = (sig["classicalSigBase64"] as? String) ?? ""
+        let pSig = (sig["pqcSignatureHex"] as? String) ?? ""
+        let digest = DnisSignedEpochHeader.digestHex(transcriptHex: DnisHex.encode(transcript), classicalSigBase64: cSig, pqcSignatureHex: pSig)
+        let signed = DnisSignedEpochHeader(
+            issuerDistributedId: issuer,
+            epochNumber: header.epochNumber,
+            genesisLeaf0Hex: header.genesisLeaf0Hex.lowercased(),
+            prevEpochRootHex: header.prevEpochRootHex.lowercased(),
+            stateRootHex: header.stateRootHex.lowercased(),
+            recursiveAccumulatorHex: header.recursiveAccumulatorHex.lowercased(),
+            operationCount: header.operationCount,
+            settledAt: header.settledAt,
+            issuerClassicalPublicKeyPem: pem,
+            issuerPqcPublicKeyHex: pqc,
+            signature: sig,
+            headerDigestHex: digest
+        )
+        if epochStore == nil, let dir = storageDir {
+            epochStore = DnisPeerEpochHeaderStore(stateDir: dir)
+        }
+        // Keep a previously settled header for this epoch so a restart does not look like equivocation.
+        if let existing = epochStore?.getHeader(issuer, epochNumber: header.epochNumber) {
+            let check = DnisSignedEpochHeader.verify(
+                existing,
+                issuerDistributedId: issuer,
+                genesisLeaf0Hex: DnisGenesis.merkleRootHex,
+                issuerClassicalPublicKeyPem: pem,
+                issuerPqcPublicKeyHex: pqc
+            )
+            if check.valid {
+                localSignedEpochHeader = existing
+                return
+            }
+        }
+        localSignedEpochHeader = signed
+        _ = epochStore?.ingest(
+            signed,
+            issuerDistributedId: issuer,
+            issuerClassicalPublicKeyPem: pem,
+            issuerPqcPublicKeyHex: pqc
+        )
+    }
+
+    /// Pull signed epoch headers for a remote peer over garlic and ingest them pinned to that peer's lease keys.
+    func syncPeerEpochHeaders(peer: GarlicPeerTransport.VerifiedPeerEntry) -> Int {
+        let fetched = GarlicPeerTransport.shared.fetchRemoteGarlic(
+            targetAddress: peer.distributedId,
+            method: "GET",
+            pathWithQuery: "/dnis-peer/epoch-headers",
+            headers: [:],
+            body: Data(),
+            service: "site"
+        )
+        guard fetched.verified, fetched.statusCode == 200,
+              let obj = (try? JSONSerialization.jsonObject(with: fetched.body)) as? [String: Any],
+              (obj["ok"] as? Bool) == true,
+              let arr = obj["headers"] as? [[String: Any]] else { return 0 }
+        let sorted = arr.compactMap { DnisSignedEpochHeader(json: $0) }.sorted { $0.epochNumber < $1.epochNumber }
+        var accepted = 0
+        for h in sorted {
+            let hIssuer = DnisAddress.normalizeDistributedId(h.issuerDistributedId) ?? h.issuerDistributedId
+            let target = DnisAddress.normalizeDistributedId(peer.distributedId) ?? peer.distributedId
+            let pinPeer: GarlicPeerTransport.VerifiedPeerEntry?
+            if hIssuer == target {
+                pinPeer = peer
+            } else {
+                pinPeer = GarlicPeerTransport.shared.peerEntry(for: hIssuer)
+            }
+            guard let pinPeer else { continue }
+            let ing = epochStore?.ingest(
+                h,
+                issuerDistributedId: pinPeer.distributedId,
+                issuerClassicalPublicKeyPem: pinPeer.classicalPubPem,
+                issuerPqcPublicKeyHex: pinPeer.pqcPubHex
+            )
+            if ing?.valid == true { accepted += 1 }
+        }
+        return accepted
+    }
+
     private func issueLocalZkTlsCertLocked() {
         guard let edKp = classicalPrivKey as? DnisHybridKeyPair else { return }
         if let issued = DnisZkTls.issueLocalCertificate(
@@ -588,6 +690,7 @@ final class InAppDnisDaemon {
         ) {
             localZkTlsCert = issued.certificate
             localEpochHeader = issued.epochHeader
+            publishLocalSignedEpochHeaderLocked(issued.epochHeader)
             if let data = try? JSONSerialization.data(withJSONObject: [
                 "certificate": issued.certificate.toJson(),
                 "epochHeader": issued.epochHeader.toJson()
@@ -1634,6 +1737,21 @@ final class InAppDnisDaemon {
 
     private func handlePeer(fd: Int32) {
         guard let req = readRequest(fd: fd) else { return }
+        if req.pathname == "/dnis-peer/epoch-headers" && req.method == "GET" {
+            lock.lock(); let disc = zkDiscoverable; let ca = canonicalAddress; lock.unlock()
+            if !disc && !req.query.contains("invite=") {
+                writeJson(fd: fd, status: 403, obj: ["ok": false, "error": "Network discoverability not approved: direct-invite peer card required"])
+                return
+            }
+            let headers = epochStore?.getAllVerifiedHeaders() ?? []
+            writeJson(fd: fd, status: 200, obj: [
+                "ok": true,
+                "issuerDistributedId": ca,
+                "genesisLeaf0Hex": DnisGenesis.merkleRootHex,
+                "headers": headers.map { $0.toJson() }
+            ])
+            return
+        }
         if req.pathname == "/dnis-peer/gossip" && req.method == "POST" {
             if let incoming = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] {
                 lock.lock(); let ca = canonicalAddress; lock.unlock()
@@ -1717,7 +1835,26 @@ final class InAppDnisDaemon {
             let respStatus: Int
             var respHdrs: [String: String]
             let respBody: Data
-            if path == "/.well-known/elysium-zktls-cert.json" {
+            if path == "/dnis-peer/epoch-headers" || path.hasPrefix("/dnis-peer/epoch-headers?") {
+                lock.lock(); let disc = zkDiscoverable; let caNow = canonicalAddress; lock.unlock()
+                let invited = path.contains("invite=")
+                if !disc && !invited {
+                    respStatus = 403
+                    respHdrs = ["content-type": "application/json; charset=utf-8"]
+                    respBody = Data("{\"ok\":false,\"error\":\"Network discoverability not approved: direct-invite peer card required\"}".utf8)
+                } else {
+                    let headers = epochStore?.getAllVerifiedHeaders() ?? []
+                    let obj: [String: Any] = [
+                        "ok": true,
+                        "issuerDistributedId": caNow,
+                        "genesisLeaf0Hex": DnisGenesis.merkleRootHex,
+                        "headers": headers.map { $0.toJson() }
+                    ]
+                    respStatus = 200
+                    respHdrs = ["content-type": "application/json; charset=utf-8"]
+                    respBody = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? Data()
+                }
+            } else if path == "/.well-known/elysium-zktls-cert.json" {
                 if let bundle = localCertBundleJson(),
                    let bData = try? JSONSerialization.data(withJSONObject: bundle, options: [.sortedKeys]) {
                     respStatus = 200
@@ -2037,7 +2174,11 @@ final class InAppDnisDaemon {
         let h = localEpochHeader
         lock.unlock()
         guard let c, let h else { return nil }
-        return ["ok": true, "certificate": c.toJson(), "epochHeader": h.toJson()]
+        var bundle: [String: Any] = ["ok": true, "certificate": c.toJson(), "epochHeader": h.toJson()]
+        let signed = epochStore?.getHeadersForPeer(canonicalAddress) ?? []
+        if !signed.isEmpty { bundle["epochHeaders"] = signed.map { $0.toJson() } }
+        if let role = activeRoleRecord, roleVerified { bundle["roleRecord"] = role.toJson() }
+        return bundle
     }
 
     private func isValidPrivateSession(req: HttpReq, expectedNode: String) -> Bool {
@@ -2267,10 +2408,62 @@ final class InAppDnisDaemon {
                     outRole = rec.role; outMode = rec.mode; outVis = rec.visibility
                 }
             }
+            // Amendment 3: remote padlock is green ONLY against a verified signed epoch header pinned to the peer lease.
+            if certFetch.verified && certFetch.statusCode == 200,
+               let obj = (try? JSONSerialization.jsonObject(with: certFetch.body)) as? [String: Any],
+               let inline = obj["epochHeaders"] as? [[String: Any]] {
+                let sorted = inline.compactMap { DnisSignedEpochHeader(json: $0) }.sorted { $0.epochNumber < $1.epochNumber }
+                for h in sorted {
+                    _ = epochStore?.ingest(
+                        h,
+                        issuerDistributedId: canonical,
+                        issuerClassicalPublicKeyPem: peer.classicalPubPem,
+                        issuerPqcPublicKeyHex: peer.pqcPubHex,
+                        nowMs: nowMs
+                    )
+                }
+            }
+            let remoteProof: DnisZkAcceptanceProof? = {
+                guard certFetch.verified, certFetch.statusCode == 200,
+                      let obj = (try? JSONSerialization.jsonObject(with: certFetch.body)) as? [String: Any] else { return nil }
+                let certObj = (obj["certificate"] as? [String: Any]) ?? obj
+                guard let proofObj = certObj["zkAcceptanceProof"] as? [String: Any] else { return nil }
+                return DnisZkAcceptanceProof(json: proofObj)
+            }()
+            if let remoteProof, epochStore?.isPeerFrozen(canonical).frozen != true,
+               epochStore?.getHeader(canonical, epochNumber: remoteProof.epochNumber) == nil {
+                _ = syncPeerEpochHeaders(peer: peer)
+            }
+            let freeze = epochStore?.isPeerFrozen(canonical) ?? (frozen: false, reason: nil)
             let padEval = DnisPadlock.evaluate(address: canonical, store: .shared, daemon: .shared, nowMs: nowMs)
-            let padGreen = padEval?.lockState == "green"
-            if padEval?.lockState == "red" { hardCryptoFailure = true }
-            stepPadlock = step(padGreen, padGreen ? "pass" : (padEval?.lockState == "red" ? "fail" : "unverified"), padEval?.reason ?? "Remote ZK-TLS certificate not yet fetched", ["lockState": padEval?.lockState ?? "amber", "certFingerprint": padEval?.certFingerprint ?? ""])
+            var padGreen = false
+            var padStatus = "unverified"
+            var padSummary = padEval?.reason ?? "Remote ZK-TLS certificate not yet fetched"
+            if freeze.frozen {
+                hardCryptoFailure = true
+                padStatus = "blocked"
+                padSummary = "Remote peer frozen (target-only fail-closed): \(freeze.reason ?? "epoch-header equivocation")"
+            } else if let remoteProof,
+                      let signedHeader = epochStore?.getHeader(canonical, epochNumber: remoteProof.epochNumber) {
+                let proofCheck = DnisSignedEpochHeader.verifyZkAcceptanceProofAgainstSignedHeader(remoteProof, header: signedHeader)
+                let cryptoOk = padEval?.lockState == "green" || (padEval?.lockState == "amber" && padEval?.checks.zkRollupSettled != true)
+                if proofCheck.valid && padEval?.lockState != "red" {
+                    padGreen = true
+                    padStatus = "pass"
+                    padSummary = "Remote ZK acceptance proof settled against signed epoch \(signedHeader.epochNumber)"
+                } else if padEval?.lockState == "red" {
+                    hardCryptoFailure = true
+                    padStatus = "fail"
+                    padSummary = padEval?.reason ?? proofCheck.reason
+                } else {
+                    padSummary = proofCheck.reason
+                }
+                _ = cryptoOk
+            } else {
+                if padEval?.lockState == "red" { hardCryptoFailure = true; padStatus = "fail" }
+                padSummary = "Remote ZK-TLS cryptography awaiting trusted signed epoch-header settlement"
+            }
+            stepPadlock = step(padGreen, padStatus, padSummary, ["lockState": padGreen ? "green" : (freeze.frozen || padStatus == "fail" ? "red" : "amber"), "forkFrozen": freeze.frozen, "certFingerprint": padEval?.certFingerprint ?? ""])
         } else {
             stepId = step(false, "unverified", "Target peer not yet discovered in gossip directory")
             stepMlDsa = step(false, "unverified", "Peer ML-DSA-65 key not yet received")

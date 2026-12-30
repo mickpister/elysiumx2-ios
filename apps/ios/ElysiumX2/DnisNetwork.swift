@@ -4134,7 +4134,7 @@ extension DnisZkTls {
         let genesisBytes = DnisHex.decode(genesisLeaf0) ?? []
         let leafBytes = DnisHex.decode(leafHash) ?? []
         let epochRootHex = DnisHex.encode(DnisRollup.hashNode(genesisBytes, leafBytes))
-        let recursiveAccHex = DnisHex.encode(DnisPrimitives.domainHash("ElysiumX2/ZKAccept/Acc/v1", [genesisLeaf0, epochRootHex, "1"]))
+        let recursiveAccHex = DnisHex.encode(DnisPrimitives.domainHash("ElysiumX2/Rollup/RecursiveEpoch/v1", [DnisGenesis.anchorHex, genesisLeaf0, epochRootHex, "1"]))
         let challengeHex = DnisHex.encode(DnisPrimitives.domainHash("ElysiumX2/ZKAccept/Challenge/v1", ["1", epochRootHex, norm, icHex, blinded, leafHash]))
         let witnessRespHex = DnisHex.encode(DnisPrimitives.domainHash("ElysiumX2/ZKAccept/Response/v1", [challengeHex, recursiveAccHex, icHex, blinded]))
 
