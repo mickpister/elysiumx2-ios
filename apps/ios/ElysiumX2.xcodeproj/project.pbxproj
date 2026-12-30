@@ -35,7 +35,7 @@
 		A100000000000000000000F3 /* OrdinaryCookieJar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrdinaryCookieJar.swift; sourceTree = "<group>"; };
 		A100000000000000000000F5 /* DnisGateway.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DnisGateway.swift; sourceTree = "<group>"; };
 		A100000000000000000000F7 /* InAppDnisDaemon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InAppDnisDaemon.swift; sourceTree = "<group>"; };
-		A100000000000000000000FA /* DnisEpochHeaderSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DnisEpochHeaderSync.swift; sourceTree = "<group>"; };
+		A100000000000000000000FC /* DnisEpochHeaderSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DnisEpochHeaderSync.swift; sourceTree = "<group>"; };
 		A100000000000000000000F9 /* GarlicPeerTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GarlicPeerTransport.swift; sourceTree = "<group>"; };
 		A100000000000000000000B5 /* IpfsLock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IpfsLock.swift; sourceTree = "<group>"; };
 		A100000000000000000000B6 /* CertbotWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CertbotWire.swift; sourceTree = "<group>"; };
@@ -78,7 +78,7 @@
 		A100000000000000000000F4 /* OrdinaryCookieJar.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000F3 /* OrdinaryCookieJar.swift */; };
 		A100000000000000000000F6 /* DnisGateway.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000F5 /* DnisGateway.swift */; };
 		A100000000000000000000F8 /* InAppDnisDaemon.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000F7 /* InAppDnisDaemon.swift */; };
-		A100000000000000000000FB /* DnisEpochHeaderSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000FA /* DnisEpochHeaderSync.swift */; };
+		A100000000000000000000FD /* DnisEpochHeaderSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000FC /* DnisEpochHeaderSync.swift */; };
 		A100000000000000000000FA /* GarlicPeerTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000F9 /* GarlicPeerTransport.swift */; };
 		A100000000000000000000C6 /* CertbotWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B6 /* CertbotWire.swift */; };
 		A100000000000000000000C7 /* OrganicCrawler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B7 /* OrganicCrawler.swift */; };
@@ -122,7 +122,7 @@
 				A100000000000000000000F4 /* OrdinaryCookieJar.swift in Sources */,
 				A100000000000000000000F6 /* DnisGateway.swift in Sources */,
 				A100000000000000000000F8 /* InAppDnisDaemon.swift in Sources */,
-				A100000000000000000000FB /* DnisEpochHeaderSync.swift in Sources */,
+				A100000000000000000000FD /* DnisEpochHeaderSync.swift in Sources */,
 				A100000000000000000000FA /* GarlicPeerTransport.swift in Sources */,
 				A100000000000000000000C6 /* CertbotWire.swift in Sources */,
 				A100000000000000000000C7 /* OrganicCrawler.swift in Sources */,
@@ -182,7 +182,7 @@
 				A100000000000000000000F3 /* OrdinaryCookieJar.swift */,
 				A100000000000000000000F5 /* DnisGateway.swift */,
 				A100000000000000000000F7 /* InAppDnisDaemon.swift */,
-				A100000000000000000000FA /* DnisEpochHeaderSync.swift */,
+				A100000000000000000000FC /* DnisEpochHeaderSync.swift */,
 				A100000000000000000000F9 /* GarlicPeerTransport.swift */,
 				A100000000000000000000B6 /* CertbotWire.swift */,
 				A100000000000000000000B7 /* OrganicCrawler.swift */,
