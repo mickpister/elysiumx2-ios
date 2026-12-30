@@ -1030,6 +1030,65 @@ enum LinuxSelfTest {
             DnisOnboardingSession.shared.vpnActive = false
         }
 
+        // Wave 2D GarlicPeerTransport: X25519+ML-KEM-768 garlic envelope, AES-256-GCM LeaseSet, Schnorr ZK liveness, signed peer lease & per-target isolation.
+        do {
+            let aesKey: [UInt8] = (0..<32).map { UInt8($0 &+ 17) }
+            let aesNonce: [UInt8] = (0..<12).map { UInt8($0 &+ 3) }
+            let aesPlain: [UInt8] = Array("dnis-garlic-leaseset-aes256gcm".utf8)
+            let aesAad: [UInt8] = Array("leaseset-v1".utf8)
+            let aesSealed = GarlicPeerTransport.aes256GcmSeal(key: aesKey, nonce: aesNonce, plain: aesPlain, aad: aesAad)
+            let aesOpened = GarlicPeerTransport.aes256GcmOpen(key: aesKey, nonce: aesNonce, ct: aesSealed.ct, tag: aesSealed.tag, aad: aesAad)
+            check("Wave2D Garlic: AES-256-GCM LeaseSet round-trip", aesOpened == aesPlain)
+            var badTag = aesSealed.tag
+            badTag[badTag.count - 1] ^= 0xFF
+            check("Wave2D Garlic: AES-256-GCM rejects tampered tag", GarlicPeerTransport.aes256GcmOpen(key: aesKey, nonce: aesNonce, ct: aesSealed.ct, tag: badTag, aad: aesAad) == nil)
+
+            let hop = GarlicPeerTransport.createGarlicHop(hopId: "selftest-hop-01")
+            let env = GarlicPeerTransport.encryptGarlicEnvelope(
+                payloadJson: "{\"type\":\"dnis-garlic-http-request\",\"path\":\"/\"}",
+                recipientX25519PubPem: hop.x25519PubPem,
+                recipientMlKemPubSpkiHex: hop.mlKemPubSpkiHex,
+                hopId: hop.hopId,
+                aadContext: "dnis-garlic-selftest"
+            )
+            let opened: [String: Any]? = env.flatMap {
+                GarlicPeerTransport.decryptGarlicEnvelope($0, recipientX25519PrivRaw: hop.x25519PrivRaw, recipientMlKemSecRaw: hop.mlKemSecRaw, aadContext: "dnis-garlic-selftest")
+            }
+            check("Wave2D Garlic: X25519+ML-KEM-768+ChaCha20-Poly1305 garlic envelope round-trip", (opened?["type"] as? String) == "dnis-garlic-http-request")
+            let wrongAad: [String: Any]? = env.flatMap {
+                GarlicPeerTransport.decryptGarlicEnvelope($0, recipientX25519PrivRaw: hop.x25519PrivRaw, recipientMlKemSecRaw: hop.mlKemSecRaw, aadContext: "wrong-aad")
+            }
+            check("Wave2D Garlic: garlic envelope fails closed on wrong AAD", wrongAad == nil)
+
+            let tmpGarlicDir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-garlic-selftest-(UUID().uuidString)", isDirectory: true)
+            defer {
+                InAppDnisDaemon.shared.stop()
+                try? FileManager.default.removeItem(at: tmpGarlicDir)
+            }
+            let startedG = InAppDnisDaemon.shared.start(storageDir: tmpGarlicDir, gatewayPort: 0, peerPort: 0, ircPort: 0)
+            check("Wave2D Garlic: peer port 17778 gossip respects ZK discoverability & returns verified SignedPeerLeaseRecord", startedG && {
+                DnisGateway.routerBaseOverride = "http://127.0.0.1:\(InAppDnisDaemon.shared.boundGatewayPort)"
+                let respOff = DnisGateway.request("POST", "http://127.0.0.1:\(InAppDnisDaemon.shared.boundPeerPort)/dnis-peer/gossip", body: "{\"self\":null,\"knownPeers\":[]}")
+                let offObj = (respOff?.body).flatMap { (d: Data) in (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] }
+                let offHidden = offObj?["self"] is NSNull
+                _ = DnisGateway.setDiscoverability(true)
+                let resp = DnisGateway.request("POST", "http://127.0.0.1:\(InAppDnisDaemon.shared.boundPeerPort)/dnis-peer/gossip", body: "{\"self\":null,\"knownPeers\":[]}")
+                DnisGateway.routerBaseOverride = nil
+                guard offHidden,
+                      resp?.status == 200,
+                      let data = resp?.body,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let ownLease = obj["self"] as? [String: Any] else { return false }
+                let valid = GarlicPeerTransport.verifySignedPeerLeaseRecord(ownLease)
+                var tampered = ownLease
+                if var info = tampered["nodeInfo"] as? [String: Any] {
+                    info["distributedId"] = "tampered.AAAAAAAAAAAAAA"
+                    tampered["nodeInfo"] = info
+                }
+                return valid && !GarlicPeerTransport.verifySignedPeerLeaseRecord(tampered)
+            }())
+        }
+
         if failed > 0 {
             fputs("\(failed) checks failed\n", stderr)
             exit(1)

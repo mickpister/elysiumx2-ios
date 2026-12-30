@@ -173,6 +173,7 @@ final class InAppDnisDaemon {
         if ircFd >= 0 { closeSocket(ircFd); ircFd = -1 }
         resetVolatileIrcLocked()
         lock.unlock()
+        GarlicPeerTransport.shared.clearPeers()
         #if canImport(UIKit)
         endBackgroundKeepAlive()
         #endif
@@ -204,19 +205,10 @@ final class InAppDnisDaemon {
         classicalPrivKey = ed
 
         let idFile = storageDir.appendingPathComponent("node-address.json")
-        if let raw = try? Data(contentsOf: idFile),
-           let j = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
-           let ca = j["canonicalAddress"] as? String, ca.contains("."),
-           let ia = j["ircHostAddress"] as? String, ia.contains(".") {
-            canonicalAddress = ca
-            ircHostAddress = ia
-            ircNetworkId = "elysium-irc://" + ia
-            registrationTokenFingerprint = String(DnisHex.encode(DnisPrimitives.domainHash("ElysiumX2/RegToken/v1", [ca, mlDsaPubSpkiHex])).prefix(32))
-            return
-        }
-        let nodeId = String(DnisBase58.encode(DnisPrimitives.domainHash("ElysiumX2/NodeId/v1", [classicalPubPem, mlDsaPubSpkiHex])).prefix(14))
+        let nodeId = GarlicPeerTransport.deriveSiteNodeId(classicalPublicKeyPem: classicalPubPem, pqcPublicKeyHex: mlDsaPubSpkiHex)
         let ircId = String(DnisBase58.encode(DnisPrimitives.domainHash("ElysiumX2/IrcHostId/v1", [classicalPubPem, mlDsaPubSpkiHex])).prefix(14))
         canonicalAddress = "ios.\(nodeId)"
+        GarlicPeerTransport.shared.initLocalHop(nodeId: nodeId)
         ircHostAddress = "\(IrcWizard.defaultLabel).\(ircId)"
         ircNetworkId = "elysium-irc://" + ircHostAddress
         registrationTokenFingerprint = String(DnisHex.encode(DnisPrimitives.domainHash("ElysiumX2/RegToken/v1", [canonicalAddress, mlDsaPubSpkiHex])).prefix(32))
@@ -457,7 +449,13 @@ final class InAppDnisDaemon {
     }
 
     private func sendAll(fd: Int32, data: Data) -> Bool {
-        data.withUnsafeBytes { rawBuf in
+        #if canImport(Darwin)
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        #else
+        signal(SIGPIPE, SIG_IGN)
+        #endif
+        return data.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return true }
             var sent = 0
             while sent < data.count {
@@ -489,7 +487,7 @@ final class InAppDnisDaemon {
     }
 
     private func writeJson(fd: Int32, status: Int, obj: [String: Any], headOnly: Bool = false) {
-        let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+        let data = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8)
         writeResponse(fd: fd, status: status, contentType: "application/json; charset=utf-8", body: data, headOnly: headOnly)
     }
 
@@ -643,41 +641,68 @@ final class InAppDnisDaemon {
             writeJson(fd: fd, status: 200, obj: ["ok": true, "accepted": addr, "peerCount": pc])
             return false
         }
+        if req.pathname == "/api/peers" && req.method == "POST" {
+            let j = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any]
+            let ep = ((j?["endpoint"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
+            guard !ep.isEmpty else {
+                writeJson(fd: fd, status: 400, obj: ["ok": false, "error": "Peer endpoint required"])
+                return false
+            }
+            let synced = syncPeer(endpoint: ep)
+            writeJson(fd: fd, status: synced ? 200 : 502, obj: [
+                "ok": synced, "endpoint": ep, "knownPeers": GarlicPeerTransport.shared.knownPeerAddresses
+            ])
+            return false
+        }
         if req.pathname.hasPrefix("/dnis-irc/") {
             let rest = String(req.pathname.dropFirst("/dnis-irc/".count))
             let parts = rest.split(separator: "/", maxSplits: 1)
             let id = String(parts.first ?? "").removingPercentEncoding ?? ""
             let sub = parts.count > 1 ? "/" + String(parts[1]) : "/"
+            let fullSub = req.query.isEmpty ? sub : sub + "?" + req.query
             lock.lock()
             let known = id.lowercased() == ircHostAddress.lowercased() || id.lowercased() == canonicalAddress.lowercased()
             lock.unlock()
-            if !known {
-                writeJson(fd: fd, status: 404, obj: ["ok": false, "error": "Unknown IRC node address: \(id) (fail-closed per target)"])
-                return false
+            if known {
+                let subReq = HttpReq(method: req.method, pathname: sub, query: req.query, headers: req.headers, body: req.body)
+                return dispatchIrcRequest(subReq, fd: fd)
             }
-            let subReq = HttpReq(method: req.method, pathname: sub, query: req.query, headers: req.headers, body: req.body)
-            return dispatchIrcRequest(subReq, fd: fd)
+            let remote = GarlicPeerTransport.shared.fetchRemoteGarlic(targetAddress: id, method: req.method, pathWithQuery: fullSub, headers: req.headers, body: req.body, service: "irc")
+            let ct = remote.headers["content-type"] ?? "application/octet-stream"
+            writeResponse(fd: fd, status: remote.statusCode, contentType: ct, body: remote.body, extraHeaders: [
+                "X-Elysium-DNIS-Verified": remote.verified ? "true" : "false",
+                "X-Elysium-DNIS-Node-Address": id,
+                "X-Elysium-DNIS-Garlic-Hops": String(remote.relayedHops)
+            ], headOnly: headOnly)
+            return false
         }
         if req.pathname.hasPrefix("/dnis/") {
             let rest = String(req.pathname.dropFirst("/dnis/".count))
-            let id = String(rest.split(separator: "/", maxSplits: 1).first ?? "").removingPercentEncoding ?? ""
+            let parts = rest.split(separator: "/", maxSplits: 1)
+            let id = String(parts.first ?? "").removingPercentEncoding ?? ""
+            let sub = parts.count > 1 ? "/" + String(parts[1]) : "/"
+            let fullSub = req.query.isEmpty ? sub : sub + "?" + req.query
             lock.lock()
             let ca = canonicalAddress
-            let gwP = boundGatewayPort
-            let ep = zkLivenessEpoch
-            let disc = zkDiscoverable
             lock.unlock()
             let onboardId = DnisOnboardingSession.shared.result?.distributedId
-            if id.lowercased() != ca.lowercased() && onboardId?.lowercased() != id.lowercased() {
-                writeJson(fd: fd, status: 404, obj: ["ok": false, "error": "Node address \(id) not reachable (fail-closed for this node address only)"])
+            if id.lowercased() == ca.lowercased() || onboardId?.lowercased() == id.lowercased() {
+                let html = renderLocalSiteHtml(id: id)
+                writeResponse(fd: fd, status: 200, contentType: "text/html; charset=utf-8", body: Data(html.utf8), extraHeaders: [
+                    "X-Elysium-DNIS-Verified": "true",
+                    "X-Elysium-DNIS-View-Only": "true",
+                    "X-Elysium-DNIS-Node-Address": id,
+                    "X-Elysium-DNIS-Handshake": "ml-kem-768+x25519+ml-dsa-65"
+                ], headOnly: headOnly)
                 return false
             }
-            let html = "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>ElysiumX² DNIS · \(id)</title><style>body{font-family:-apple-system,sans-serif;background:#101318;color:#E8EAED;margin:0;padding:24px;max-width:720px}code{background:#1B2028;padding:2px 6px;border-radius:4px}</style></head><body><h1>It works! — ElysiumX² DNIS Node</h1><p>Live default view-only network page served by the in-app iOS DNIS daemon on <code>127.0.0.1:\(gwP)</code>.</p><p>Node address: <code>dnis://\(id)</code></p><p>ZK Liveness Epoch: <code>\(ep)</code> · Discoverable: <code>\(disc)</code></p></body></html>"
-            writeResponse(fd: fd, status: 200, contentType: "text/html; charset=utf-8", body: Data(html.utf8), extraHeaders: [
-                "X-Elysium-DNIS-Verified": "true",
-                "X-Elysium-DNIS-View-Only": "true",
+            let remote = GarlicPeerTransport.shared.fetchRemoteGarlic(targetAddress: id, method: req.method, pathWithQuery: fullSub, headers: req.headers, body: req.body, service: "site")
+            let ct = remote.headers["content-type"] ?? "application/json; charset=utf-8"
+            writeResponse(fd: fd, status: remote.statusCode, contentType: ct, body: remote.body, extraHeaders: [
+                "X-Elysium-DNIS-Verified": remote.verified ? "true" : "false",
                 "X-Elysium-DNIS-Node-Address": id,
-                "X-Elysium-DNIS-Handshake": "ml-kem-768+x25519+ml-dsa-65"
+                "X-Elysium-DNIS-Handshake": GarlicPeerTransport.hybridHandshakeMode,
+                "X-Elysium-DNIS-Garlic-Hops": String(remote.relayedHops)
             ], headOnly: headOnly)
             return false
         }
@@ -685,14 +710,131 @@ final class InAppDnisDaemon {
         return false
     }
 
-    // MARK: - 17778 Peer Gossip
+    private func renderLocalSiteHtml(id: String) -> String {
+        lock.lock()
+        let gwP = boundGatewayPort; let ep = zkLivenessEpoch; let disc = zkDiscoverable
+        lock.unlock()
+        return "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>ElysiumX² DNIS · \(id)</title><style>body{font-family:-apple-system,sans-serif;background:#101318;color:#E8EAED;margin:0;padding:24px;max-width:720px}code{background:#1B2028;padding:2px 6px;border-radius:4px}</style></head><body><h1>It works! — ElysiumX² DNIS Node</h1><p>Live default view-only network page served by the in-app iOS DNIS daemon on <code>127.0.0.1:\(gwP)</code>.</p><p>Node address: <code>dnis://\(id)</code></p><p>ZK Liveness Epoch: <code>\(ep)</code> · Discoverable: <code>\(disc)</code></p></body></html>"
+    }
+
+    func advertisedPeerEndpoint() -> String {
+        lock.lock(); let p = boundPeerPort; lock.unlock()
+        return "http://127.0.0.1:\(p)"
+    }
+
+    func buildSignedLeaseRecord() -> [String: Any] {
+        lock.lock()
+        let ca = canonicalAddress; let edPub = classicalPubPem
+        let edSeed = (classicalPrivKey as? DnisHybridKeyPair)?.seed ?? []
+        let pqcPub = mlDsaPubSpkiHex; let disc = zkDiscoverable
+        let fp = registrationTokenFingerprint; let ircHa = ircHostAddress
+        lock.unlock()
+        return GarlicPeerTransport.shared.buildSignedLeaseRecord(
+            distributedId: ca, edPubPem: edPub, edSeed32: edSeed, pqcPubHex: pqcPub,
+            advertisedEndpoint: advertisedPeerEndpoint(), zkDiscoverable: disc,
+            regTokenFp: fp, ircHostAddress: ircHa, signFn: { self.signHybridMlDsa65($0) }
+        )
+    }
+
+    func syncPeer(endpoint: String) -> Bool {
+        let selfDir = GarlicPeerTransport.shared.buildPeerDirectory(selfRecord: buildSignedLeaseRecord(), advertisedEndpoint: advertisedPeerEndpoint())
+        lock.lock(); let ca = canonicalAddress; lock.unlock()
+        return GarlicPeerTransport.shared.syncWithPeer(endpoint: endpoint, selfDirectory: selfDir, ownCanonicalAddress: ca) { distId, _ in
+            self.lock.lock(); self.ipReplacementTable[distId] = self.syntheticIp(for: distId); self.lock.unlock()
+        }
+    }
+
+    // MARK: - 17778 Peer Gossip & Multi-Hop Garlic Circuit Relay
 
     private func handlePeer(fd: Int32) {
         guard let req = readRequest(fd: fd) else { return }
+        if req.pathname == "/dnis-peer/gossip" && req.method == "POST" {
+            if let incoming = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] {
+                lock.lock(); let ca = canonicalAddress; lock.unlock()
+                GarlicPeerTransport.shared.mergePeerDirectory(incoming, ownCanonicalAddress: ca) { distId, _ in
+                    self.lock.lock(); self.ipReplacementTable[distId] = self.syntheticIp(for: distId); self.lock.unlock()
+                }
+            }
+            lock.lock(); let disc = zkDiscoverable; lock.unlock()
+            let selfRec = (disc || req.query.contains("invite=")) ? buildSignedLeaseRecord() : nil
+            let dir = GarlicPeerTransport.shared.buildPeerDirectory(selfRecord: selfRec, advertisedEndpoint: advertisedPeerEndpoint())
+            writeJson(fd: fd, status: 200, obj: dir)
+            return
+        }
+        if req.pathname == "/dnis-peer/ping" && req.method == "POST" {
+            let j = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any]
+            let nonce = (j?["nonce"] as? String) ?? ""
+            guard !nonce.isEmpty else {
+                writeJson(fd: fd, status: 400, obj: ["ok": false, "error": "Ping nonce required"])
+                return
+            }
+            writeJson(fd: fd, status: 200, obj: ["ok": true, "nonce": nonce, "record": buildSignedLeaseRecord(), "advertisedEndpoint": advertisedPeerEndpoint()])
+            return
+        }
+        if req.pathname == "/dnis-peer/garlic" && req.method == "POST" {
+            guard let hop = GarlicPeerTransport.shared.localHop,
+                  let env = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
+                  let reqClove = GarlicPeerTransport.decryptGarlicEnvelope(env, recipientX25519PrivRaw: hop.x25519PrivRaw, recipientMlKemSecRaw: hop.mlKemSecRaw, aadContext: "dnis-http-request"),
+                  let reqId = reqClove["requestId"] as? String,
+                  let target = reqClove["targetAddress"] as? String,
+                  let replyPubPem = reqClove["replyPublicKeyPem"] as? String,
+                  let replyMlKemHex = reqClove["replyMlKemPublicKeyHex"] as? String else {
+                writeJson(fd: fd, status: 400, obj: ["ok": false, "error": "Invalid garlic envelope"])
+                return
+            }
+            let method = ((reqClove["method"] as? String) ?? "GET").uppercased()
+            let path = (reqClove["path"] as? String) ?? "/"
+            let service = (reqClove["service"] as? String) ?? "site"
+            let reqHdrs = (reqClove["headers"] as? [String: String]) ?? [:]
+            let reqBody = Data(base64Encoded: (reqClove["bodyBase64"] as? String) ?? "") ?? Data()
+
+            lock.lock()
+            let ca = canonicalAddress; let edPub = classicalPubPem; let pqcPub = mlDsaPubSpkiHex
+            lock.unlock()
+            let isLocalSite = target.lowercased() == ca.lowercased() || DnisOnboardingSession.shared.result?.distributedId.lowercased() == target.lowercased()
+
+            let respStatus: Int
+            var respHdrs: [String: String]
+            let respBody: Data
+            if isLocalSite {
+                respStatus = 200
+                respHdrs = ["content-type": "text/html; charset=utf-8"]
+                respBody = Data(renderLocalSiteHtml(id: ca).utf8)
+            } else {
+                // Multi-hop WAN garlic relay to verified peer
+                let prevHops = Int(reqHdrs["x-dnis-relay-hops"] ?? "0") ?? 0
+                let relayed = GarlicPeerTransport.shared.fetchRemoteGarlic(targetAddress: target, method: method, pathWithQuery: path, headers: reqHdrs, body: reqBody, service: service, relayDepth: prevHops + 1)
+                respStatus = relayed.statusCode
+                respHdrs = relayed.headers
+                respHdrs["x-elysium-dnis-relayed"] = "true"
+                respBody = relayed.body
+            }
+            var unsignedResp: [String: Any] = [
+                "requestId": reqId,
+                "distributedId": isLocalSite ? ca : target,
+                "method": method,
+                "path": path,
+                "statusCode": respStatus,
+                "headers": respHdrs,
+                "bodyBase64": respBody.base64EncodedString(),
+                "timestamp": Int64(Date().timeIntervalSince1970 * 1000),
+                "classicalPublicKeyPem": edPub,
+                "pqcPublicKeyHex": pqcPub
+            ]
+            unsignedResp["signature"] = signHybridMlDsa65(Data(GarlicPeerTransport.canonicalResponseTranscript(unsignedResp)))
+            guard let respData = try? JSONSerialization.data(withJSONObject: unsignedResp, options: [.sortedKeys]),
+                  let respStr = String(data: respData, encoding: .utf8),
+                  let encResp = GarlicPeerTransport.encryptGarlicEnvelope(payloadJson: respStr, recipientX25519PubPem: replyPubPem, recipientMlKemPubSpkiHex: replyMlKemHex, hopId: hop.hopId, aadContext: "dnis-http-response:" + reqId) else {
+                writeJson(fd: fd, status: 500, obj: ["ok": false, "error": "Failed to encrypt garlic response"])
+                return
+            }
+            writeJson(fd: fd, status: 200, obj: encResp)
+            return
+        }
         if req.pathname == "/health" || req.pathname == "/gossip" {
             writeJson(fd: fd, status: 200, obj: ["ok": true, "service": "dnis-peer", "peerCard": buildSignedPeerCard()])
         } else {
-            writeJson(fd: fd, status: 404, obj: ["ok": false, "error": "Use /health or /gossip"])
+            writeJson(fd: fd, status: 404, obj: ["ok": false, "error": "Use /dnis-peer/gossip, /dnis-peer/garlic, /dnis-peer/ping, or /health"])
         }
     }
 
